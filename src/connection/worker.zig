@@ -23,8 +23,8 @@ pub const SpawnWorkerFn = *const fn (*ClientWorker) std.Thread.SpawnError!std.Th
 
 pub const Scheduling = struct {
     setup_attempts_per_pass: usize,
-    ready_turns_per_pass: usize,
-    session_turn: ClientSession.TurnBudget,
+    process_calls_per_pass: usize,
+    session_processing_budget: ClientSession.ProcessingBudget,
 
     pub fn validate(self: Scheduling) error{InvalidSchedulingBudget}!void {
         _ = self;
@@ -292,34 +292,35 @@ fn recordReadyEvents(self: *ClientWorker, events: []const Poller.Interface.Event
         }
     }
 
-    self.publishReadyHead(null, now_ns);
+    self.recordReadyQueueTiming(null, now_ns);
 }
 
 fn processReadyWithinBudget(self: *ClientWorker) void {
-    for (0..self._scheduling.ready_turns_per_pass) |_| {
+    for (0..self._scheduling.process_calls_per_pass) |_| {
         if (self._admission.lifecycle() != .running) break;
 
-        const turn = self._ready.pop() orelse break;
+        const ready_session = self._ready.pop() orelse break;
         const now_ns = std.Io.Clock.awake.now(self._io);
-        const served_wait_ns = turn.ready_since_ns.durationTo(now_ns);
-        self.publishReadyHead(served_wait_ns, now_ns);
+        const served_wait_ns = ready_session.ready_since_ns.durationTo(now_ns);
+        self.recordReadyQueueTiming(served_wait_ns, now_ns);
         self._capacity.recordSchedulerCheckpoint(now_ns);
-        const outcome = turn.session.process(turn.signals, self._scheduling.session_turn) catch |err| {
-            self.closeOwned(.{ .session = turn.session });
-            self._logger.err("connection: session turn failed", err, @errorReturnTrace());
+
+        const outcome = ready_session.session.process(ready_session.signals, self._scheduling.session_processing_budget) catch |err| {
+            self.closeOwned(.{ .session = ready_session.session });
+            self._logger.err("connection: session processing failed", err, @errorReturnTrace());
             continue;
         };
 
         switch (outcome) {
-            .runnable => |signals| self.scheduleContinuation(turn.session, signals),
-            .waiting => |watch_options| self._poller.modify(turn.session.stream(), .{
+            .runnable => |signals| self.scheduleContinuation(ready_session.session, signals),
+            .waiting => |watch_options| self._poller.modify(ready_session.session.stream(), .{
                 .read = watch_options.read,
                 .write = watch_options.write,
             }) catch |err| {
-                self.closeOwned(.{ .session = turn.session });
+                self.closeOwned(.{ .session = ready_session.session });
                 self._logger.err("connection: failed to update socket watch options", err, @errorReturnTrace());
             },
-            .closed => self.closeOwned(.{ .session = turn.session }),
+            .closed => self.closeOwned(.{ .session = ready_session.session }),
         }
     }
 }
@@ -329,13 +330,13 @@ fn scheduleContinuation(self: *ClientWorker, session: *ClientSession, signals: C
     var next_signals = signals;
     next_signals.local_work = true;
     self._ready.push(session, next_signals, now_ns);
-    self.publishReadyHead(null, now_ns);
+    self.recordReadyQueueTiming(null, now_ns);
 }
 
 // The oldest ready timestamp tracks when the oldest waiting session became ready.
 // served_wait_ns is the wait duration for the session just picked to run.
-// Each serviced turn gives a new wait sample. Pass null when no session was picked.
-fn publishReadyHead(self: *ClientWorker, served_wait_ns: ?std.Io.Duration, now_ns: std.Io.Timestamp) void {
+// Each processing call gives a new wait sample. Pass null when no session was picked.
+fn recordReadyQueueTiming(self: *ClientWorker, served_wait_ns: ?std.Io.Duration, now_ns: std.Io.Timestamp) void {
     self._capacity.readyChanged(self._ready.oldestTimestamp(), served_wait_ns, now_ns);
 }
 
@@ -370,7 +371,7 @@ fn closeOwned(self: *ClientWorker, connection: OwnedConnection) void {
         },
         .session => |session| blk: {
             self._ready.remove(session);
-            self.publishReadyHead(null, std.Io.Clock.awake.now(self._io));
+            self.recordReadyQueueTiming(null, std.Io.Clock.awake.now(self._io));
             break :blk self.detachSession(session);
         },
     };

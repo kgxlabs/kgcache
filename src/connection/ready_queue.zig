@@ -3,7 +3,7 @@ const ClientSession = @import("session.zig");
 
 const ReadyQueue = @This();
 
-pub const Turn = struct {
+pub const ReadySession = struct {
     session: *ClientSession,
     ready_since_ns: std.Io.Timestamp,
     signals: ClientSession.ReadySignals,
@@ -18,8 +18,9 @@ pub fn push(self: *ReadyQueue, session: *ClientSession, signals: ClientSession.R
     @panic("ReadyQueue.push is not implemented");
 }
 
-// Unlink and capture signals before service. A later turn gets a new timestamp.
-pub fn pop(self: *ReadyQueue) ?Turn {
+// Unlink and capture signals before processing.
+// Assign a new timestamp when the session is queued again.
+pub fn pop(self: *ReadyQueue) ?ReadySession {
     _ = self;
     @panic("ReadyQueue.pop is not implemented");
 }

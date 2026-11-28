@@ -44,7 +44,7 @@ pub const ReadyState = struct {
     signals: ReadySignals = .{},
 };
 
-pub const TurnBudget = struct {
+pub const ProcessingBudget = struct {
     max_commands: usize,
     max_read_bytes: usize,
     max_write_bytes: usize,
@@ -56,7 +56,11 @@ pub const WatchOptions = struct {
     write: bool,
 };
 
-pub const TurnOutcome = union(enum) {
+// runnable: there is still work to process now, but the budget is used up.
+// waiting: we need read or write readiness to continue. Return for now so
+// the worker can process other sessions without blocking the event loop.
+// closed: this session is finished. Close it and release its resources.
+pub const ProcessingOutcome = union(enum) {
     runnable: ReadySignals,
     waiting: WatchOptions,
     closed,
@@ -109,7 +113,7 @@ pub fn deinit(_: *ClientSession) void {
 
 // Nonblocking worker service. Preserve partial input/output and command order.
 // The existing blocking serve method is not used by the fixed-worker scheduler.
-pub fn process(self: *ClientSession, signals: ReadySignals, budget: TurnBudget) anyerror!TurnOutcome {
+pub fn process(self: *ClientSession, signals: ReadySignals, budget: ProcessingBudget) anyerror!ProcessingOutcome {
     _ = .{ self, signals, budget };
     @panic("ClientSession.process is not implemented");
 }
