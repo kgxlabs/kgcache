@@ -51,14 +51,14 @@ pub const TurnBudget = struct {
     max_duration_ns: std.Io.Duration,
 };
 
-pub const WaitInterests = struct {
+pub const WatchOptions = struct {
     read: bool,
     write: bool,
 };
 
 pub const TurnOutcome = union(enum) {
     runnable: ReadySignals,
-    waiting: WaitInterests,
+    waiting: WatchOptions,
     closed,
 };
 
@@ -109,9 +109,9 @@ pub fn deinit(_: *ClientSession) void {
 
 // Nonblocking worker service. Preserve partial input/output and command order.
 // The existing blocking serve method is not used by the fixed-worker scheduler.
-pub fn serviceTurn(self: *ClientSession, signals: ReadySignals, budget: TurnBudget) anyerror!TurnOutcome {
+pub fn process(self: *ClientSession, signals: ReadySignals, budget: TurnBudget) anyerror!TurnOutcome {
     _ = .{ self, signals, budget };
-    @panic("ClientSession.serviceTurn is not implemented");
+    @panic("ClientSession.process is not implemented");
 }
 
 pub fn stream(self: *const ClientSession) std.Io.net.Stream {

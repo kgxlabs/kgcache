@@ -156,10 +156,12 @@ pub fn assessCapacity(self: *ClientWorker, now_ns: std.Io.Timestamp) CapacityCal
 // Errors keep caller ownership. Success consumes pending before waking.
 pub fn register(self: *ClientWorker, pending: *?PendingSession) RegisterError!void {
     if (pending.* == null) return error.InvalidRegistrationState;
+
     switch (self.assessCapacity(std.Io.Clock.awake.now(self._io))) {
         .refused => |err| return err,
         .allowed => {},
     }
+
     try self._admission.enqueue(pending, std.Io.Clock.awake.now(self._io));
     self._poller.wake() catch |err| {
         self.reportFatalWorkerFailure(err, @errorReturnTrace());
@@ -238,9 +240,11 @@ fn timeoutUntil(next_check_ns: ?std.Io.Timestamp, now_ns: std.Io.Timestamp) ?tim
 fn processPendingWithinBudget(self: *ClientWorker) void {
     for (0..self._scheduling.setup_attempts_per_pass) |_| {
         if (self._admission.lifecycle() != .running) break;
+
         var pending: ?PendingSession = self._admission.takeForSetup() orelse break;
         const started_at_ns = std.Io.Clock.awake.now(self._io);
         self._capacity.recordSchedulerCheckpoint(started_at_ns);
+
         const result = self.setupSession(&pending);
         const finished_at_ns = std.Io.Clock.awake.now(self._io);
         const elapsed_ns = started_at_ns.durationTo(finished_at_ns);
@@ -294,24 +298,26 @@ fn recordReadyEvents(self: *ClientWorker, events: []const Poller.Interface.Event
 fn processReadyWithinBudget(self: *ClientWorker) void {
     for (0..self._scheduling.ready_turns_per_pass) |_| {
         if (self._admission.lifecycle() != .running) break;
+
         const turn = self._ready.pop() orelse break;
         const now_ns = std.Io.Clock.awake.now(self._io);
         const served_wait_ns = turn.ready_since_ns.durationTo(now_ns);
         self.publishReadyHead(served_wait_ns, now_ns);
         self._capacity.recordSchedulerCheckpoint(now_ns);
-        const outcome = turn.session.serviceTurn(turn.signals, self._scheduling.session_turn) catch |err| {
+        const outcome = turn.session.process(turn.signals, self._scheduling.session_turn) catch |err| {
             self.closeOwned(.{ .session = turn.session });
             self._logger.err("connection: session turn failed", err, @errorReturnTrace());
             continue;
         };
+
         switch (outcome) {
             .runnable => |signals| self.scheduleContinuation(turn.session, signals),
-            .waiting => |interests| self._poller.modify(turn.session.stream(), .{
-                .read = interests.read,
-                .write = interests.write,
+            .waiting => |watch_options| self._poller.modify(turn.session.stream(), .{
+                .read = watch_options.read,
+                .write = watch_options.write,
             }) catch |err| {
                 self.closeOwned(.{ .session = turn.session });
-                self._logger.err("connection: failed to update socket interests", err, @errorReturnTrace());
+                self._logger.err("connection: failed to update socket watch options", err, @errorReturnTrace());
             },
             .closed => self.closeOwned(.{ .session = turn.session }),
         }

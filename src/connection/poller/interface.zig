@@ -7,7 +7,7 @@ const Poller = @This();
 ptr: *anyopaque,
 vtable: *const VTable,
 
-pub const Interests = struct {
+pub const WatchOptions = struct {
     read: bool,
     write: bool,
 };
@@ -29,8 +29,8 @@ pub const Event = union(enum) {
 };
 
 pub const VTable = struct {
-    add: *const fn (*anyopaque, std.Io.net.Stream, ClientSession.SessionId, Interests) anyerror!void,
-    modify: *const fn (*anyopaque, std.Io.net.Stream, Interests) anyerror!void,
+    add: *const fn (*anyopaque, std.Io.net.Stream, ClientSession.SessionId, WatchOptions) anyerror!void,
+    modify: *const fn (*anyopaque, std.Io.net.Stream, WatchOptions) anyerror!void,
     remove: *const fn (*anyopaque, std.Io.net.Stream) anyerror!void,
     // timeout_ms: 0 checks immediately, 1000 waits up to one second, null waits indefinitely.
     // NOTE: The array has room for 64 event records. The poller does not need to wait until all 64 slots are filled.
@@ -47,12 +47,12 @@ pub const VTable = struct {
     deinit: *const fn (*anyopaque) void,
 };
 
-pub fn add(self: *Poller, socket: std.Io.net.Stream, token: ClientSession.SessionId, interests: Interests) !void {
-    return self.vtable.add(self.ptr, socket, token, interests);
+pub fn add(self: *Poller, socket: std.Io.net.Stream, token: ClientSession.SessionId, watch_options: WatchOptions) !void {
+    return self.vtable.add(self.ptr, socket, token, watch_options);
 }
 
-pub fn modify(self: *Poller, socket: std.Io.net.Stream, interests: Interests) !void {
-    return self.vtable.modify(self.ptr, socket, interests);
+pub fn modify(self: *Poller, socket: std.Io.net.Stream, watch_options: WatchOptions) !void {
+    return self.vtable.modify(self.ptr, socket, watch_options);
 }
 
 pub fn remove(self: *Poller, socket: std.Io.net.Stream) !void {

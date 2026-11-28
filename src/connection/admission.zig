@@ -83,17 +83,20 @@ fn snapshotLocked(self: *const Admission) CapacityCalculator.AdmissionView {
 // Success consumes pending. Rejection leaves pending and all counts unchanged.
 pub fn enqueue(self: *Admission, pending: *?PendingSession, now_ns: std.Io.Timestamp) EnqueueError!void {
     const entry = pending.* orelse return error.InvalidRegistrationState;
+
     var tx = self._lock.beginUncancelable();
     defer tx.end();
+
     if (CapacityCalculator.checkHardLimits(self.snapshotLocked())) |err| return err;
-    self.commitEnqueueLocked(entry, now_ns);
+
+    self.commitEnqueue(entry, now_ns);
     pending.* = null;
 }
 
 // No allocation or callback. Commit the entry and resource counts together.
-fn commitEnqueueLocked(self: *Admission, entry: PendingSession, now_ns: std.Io.Timestamp) void {
+fn commitEnqueue(self: *Admission, entry: PendingSession, now_ns: std.Io.Timestamp) void {
     _ = .{ self, entry, now_ns };
-    @panic("Admission.commitEnqueueLocked is not implemented");
+    @panic("Admission.commitEnqueue is not implemented");
 }
 
 // Queue removal and initializing increment must happen in the same transaction.
