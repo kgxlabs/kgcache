@@ -139,9 +139,18 @@ pub fn recordSchedulerCheckpoint(self: *CapacityCalculator, now_ns: std.Io.Times
 }
 
 // Publish the replacement head and served wait together under one lock.
-pub fn readyChanged(self: *CapacityCalculator, oldest_ready_since_ns: ?std.Io.Timestamp, served_wait_ns: ?std.Io.Duration, now_ns: std.Io.Timestamp) void {
-    _ = .{ self, oldest_ready_since_ns, served_wait_ns, now_ns };
-    @panic("CapacityCalculator.readyChanged is not implemented");
+pub fn recordReadyQueueTiming(self: *CapacityCalculator, oldest_ready_since_ns: ?std.Io.Timestamp, served_wait_ns: ?std.Io.Duration, now_ns: std.Io.Timestamp) void {
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+
+    self._state.oldest_ready_since_ns = oldest_ready_since_ns;
+    const served_wait = served_wait_ns orelse return;
+    const wait_ns: f64 = @floatFromInt(served_wait.toNanoseconds());
+
+    // if what we just serve is longer waited, take that serve time
+    if (wait_ns > self.recentWaitPeak(now_ns)) {
+        self._state.recent_wait_peak = .{ .value_ns = wait_ns, .at_ns = now_ns };
+    }
 }
 
 pub fn setupFinished(self: *CapacityCalculator, elapsed_ns: std.Io.Duration, now_ns: std.Io.Timestamp) void {
@@ -198,11 +207,16 @@ fn readyDelay(self: *const CapacityCalculator, now_ns: std.Io.Timestamp) f64 {
         @floatFromInt(@max(0, since_ns.durationTo(now_ns).toNanoseconds()))
     else
         0;
+    return @max(oldest_wait_ns, self.recentWaitPeak(now_ns));
+}
+
+// calculates how much a past wait peak should count now. The value falls over time
+fn recentWaitPeak(self: *const CapacityCalculator, now_ns: std.Io.Timestamp) f64 {
     const peak = self._state.recent_wait_peak;
     const peak_age_ns: f64 = @floatFromInt(@max(0, peak.at_ns.durationTo(now_ns).toNanoseconds()));
     const peak_tau_ns: f64 = @floatFromInt(self._config.ready_peak_tau_ns.toNanoseconds());
-    const recent_wait_ns = peak.value_ns * @exp(-peak_age_ns / peak_tau_ns);
-    return @max(oldest_wait_ns, recent_wait_ns);
+
+    return peak.value_ns * @exp(-peak_age_ns / peak_tau_ns);
 }
 
 pub fn nextUpdateAt(self: *CapacityCalculator, now_ns: std.Io.Timestamp) ?std.Io.Timestamp {

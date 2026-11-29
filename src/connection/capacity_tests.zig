@@ -21,6 +21,29 @@ test "capacity scheduler checkpoint publishes progress without changing recovery
     try testing.expectEqual(at(160), capacity._state.last_scheduler_boundary_ns);
 }
 
+test "capacity ready changes publish the queue head and track the largest decayed wait" {
+    var capacity = fixture();
+    capacity.recordReadyQueueTiming(at(60), null, at(60));
+    try testing.expectEqual(at(60), capacity._state.oldest_ready_since_ns.?);
+
+    capacity.recordReadyQueueTiming(at(70), .fromMilliseconds(40), at(100));
+    try testing.expectEqual(at(70), capacity._state.oldest_ready_since_ns.?);
+    const first_peak = capacity._state.recent_wait_peak;
+    try testing.expectEqual(40 * std.time.ns_per_ms, first_peak.value_ns);
+    try testing.expectEqual(at(100), first_peak.at_ns);
+
+    capacity.recordReadyQueueTiming(null, null, at(150));
+    try testing.expectEqual(null, capacity._state.oldest_ready_since_ns);
+    try testing.expectEqualDeep(first_peak, capacity._state.recent_wait_peak);
+
+    // The first peak decays to about 14.7 ms at 200 ms and 5.4 ms at 300 ms.
+    capacity.recordReadyQueueTiming(null, .fromMilliseconds(10), at(200));
+    try testing.expectEqualDeep(first_peak, capacity._state.recent_wait_peak);
+    capacity.recordReadyQueueTiming(null, .fromMilliseconds(10), at(300));
+    try testing.expectEqual(10 * std.time.ns_per_ms, capacity._state.recent_wait_peak.value_ns);
+    try testing.expectEqual(at(300), capacity._state.recent_wait_peak.at_ns);
+}
+
 test "capacity recovery closes at the limit and does not extend the minimum closed time" {
     var capacity = fixture();
     capacity.updateRecovery(at(90));

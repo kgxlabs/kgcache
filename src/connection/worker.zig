@@ -292,6 +292,7 @@ fn recordReadyEvents(self: *ClientWorker, events: []const Poller.Interface.Event
         }
     }
 
+    // ready queue is still empty at this point, so null serve time yet
     self.recordReadyQueueTiming(null, now_ns);
 }
 
@@ -330,6 +331,7 @@ fn scheduleContinuation(self: *ClientWorker, session: *ClientSession, signals: C
     var next_signals = signals;
     next_signals.local_work = true;
     self._ready.push(session, next_signals, now_ns);
+    // not served yet. just put it back to ready queue and update the timing
     self.recordReadyQueueTiming(null, now_ns);
 }
 
@@ -337,7 +339,7 @@ fn scheduleContinuation(self: *ClientWorker, session: *ClientSession, signals: C
 // served_wait_ns is the wait duration for the session just picked to run.
 // Each processing call gives a new wait sample. Pass null when no session was picked.
 fn recordReadyQueueTiming(self: *ClientWorker, served_wait_ns: ?std.Io.Duration, now_ns: std.Io.Timestamp) void {
-    self._capacity.readyChanged(self._ready.oldestTimestamp(), served_wait_ns, now_ns);
+    self._capacity.recordReadyQueueTiming(self._ready.oldestTimestamp(), served_wait_ns, now_ns);
 }
 
 fn finishRun(self: *ClientWorker) void {
