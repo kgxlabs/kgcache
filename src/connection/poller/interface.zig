@@ -42,8 +42,9 @@ pub const VTable = struct {
     // On Linux, wake() writes 1 to the internal eventfd.
     // On macOS, wake() triggers the internal user event.
     wake: *const fn (*anyopaque) anyerror!void,
-    // On Linux, it closes the internal epoll and eventfd resources. On macOS, it closes the kqueue.
-    // But it won't close the client sockets
+    // Release a current or future wait even if wake failed. Safe to call more than once.
+    interruptWait: *const fn (*anyopaque) void,
+    // Release all backend-owned descriptors after the worker has joined.
     deinit: *const fn (*anyopaque) void,
 };
 
@@ -65,6 +66,10 @@ pub fn wait(self: *Poller, event_buffer: *EventBuffer, timeout_ms: ?time.Duratio
 
 pub fn wake(self: *Poller) !void {
     return self.vtable.wake(self.ptr);
+}
+
+pub fn interruptWait(self: *Poller) void {
+    self.vtable.interruptWait(self.ptr);
 }
 
 pub fn deinit(self: *Poller) void {
