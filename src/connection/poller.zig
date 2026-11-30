@@ -6,13 +6,11 @@ pub const EPoller = @import("poller/epoller.zig");
 pub const KqueuePoller = @import("poller/kqueuepoller.zig");
 
 pub fn init(allocator: std.mem.Allocator) !Interface {
-    const backend = switch (builtin.os.tag) {
-        .linux => try EPoller.init(allocator),
-        .macos => try KqueuePoller.init(allocator),
-        else => return error.UnsupportedPlatform,
+    return switch (builtin.os.tag) {
+        .linux => Interface.init(EPoller, allocator),
+        .macos => Interface.init(KqueuePoller, allocator),
+        else => error.UnsupportedPlatform,
     };
-
-    return backend.poller();
 }
 
 pub fn deinit(poller: *Interface) void {

@@ -143,8 +143,13 @@ pub fn markRunning(self: *Admission) bool {
 }
 
 pub fn requestStop(self: *Admission) void {
-    _ = self;
-    @panic("Admission.requestStop is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+
+    switch (self._lifecycle) {
+        .not_started, .running => self._lifecycle = .stopping,
+        .stopping, .failed, .closed => {},
+    }
 }
 
 // Preserve a closed state. Repeated failure reports must not reopen admission.
@@ -156,4 +161,33 @@ pub fn markFailed(self: *Admission) void {
 pub fn markClosed(self: *Admission) void {
     _ = self;
     @panic("Admission.markClosed is not implemented");
+}
+
+test "requestStop closes admission before or after startup and preserves terminal states" {
+    var pending: [1]PendingSession = undefined;
+    var admission: Admission = .{
+        ._allocator = std.testing.allocator,
+        ._lock = Lock.init(std.testing.io),
+        ._limits = .{
+            .queue_limit = 1,
+            .connection_limit = 1,
+            .unfinished_setup_limit = 1,
+            .buffer_limit_bytes = 1,
+            .initial_buffer_bytes = 1,
+        },
+        ._pending = &pending,
+    };
+    const cases = [_]struct { initial: Lifecycle, expected: Lifecycle }{
+        .{ .initial = .not_started, .expected = .stopping },
+        .{ .initial = .running, .expected = .stopping },
+        .{ .initial = .stopping, .expected = .stopping },
+        .{ .initial = .failed, .expected = .failed },
+        .{ .initial = .closed, .expected = .closed },
+    };
+    for (cases) |case| {
+        admission._lifecycle = case.initial;
+        admission.requestStop();
+        try std.testing.expectEqual(case.expected, admission._lifecycle);
+        try std.testing.expect(!admission.snapshot().accepting);
+    }
 }

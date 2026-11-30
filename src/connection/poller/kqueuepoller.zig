@@ -1,7 +1,6 @@
 const std = @import("std");
 const time = @import("../../time.zig");
 const Poller = @import("interface.zig");
-const WaitInterrupt = @import("wait_interrupt.zig");
 const native = @import("native.zig");
 
 const KqueuePoller = @This();
@@ -9,7 +8,6 @@ const c = std.c;
 
 _allocator: std.mem.Allocator,
 _kqueue_fd: std.posix.fd_t,
-_interrupt: WaitInterrupt,
 
 // User event identifiers are separate from socket descriptors.
 const wake_event: c.Kevent = .{
@@ -22,12 +20,10 @@ const wake_event: c.Kevent = .{
     .udata = 0,
 };
 
-pub fn init(allocator: std.mem.Allocator) !*KqueuePoller {
+pub fn init(allocator: std.mem.Allocator, interrupt_reader: std.posix.fd_t) !*KqueuePoller {
     const kqueue_fd = try native.check(c.kqueue());
     errdefer _ = c.close(kqueue_fd);
     try native.setCloseOnExec(kqueue_fd);
-    const interrupt = try WaitInterrupt.init();
-    errdefer interrupt.deinit();
 
     var wake_change = wake_event;
     // this is normal wake which means "check for work". we need both ADD and CLEAR to clear the ADD.
@@ -35,7 +31,7 @@ pub fn init(allocator: std.mem.Allocator) !*KqueuePoller {
     wake_change.flags = c.EV.ADD | c.EV.CLEAR;
     // Watch for a normal wake or EOF on the interrupt reader when the writer shuts down.
     const changes = [_]c.Kevent{ wake_change, .{
-        .ident = @intCast(interrupt.reader),
+        .ident = @intCast(interrupt_reader),
         .filter = c.EVFILT.READ,
         .flags = c.EV.ADD,
         .fflags = 0,
@@ -48,7 +44,6 @@ pub fn init(allocator: std.mem.Allocator) !*KqueuePoller {
     self.* = .{
         ._allocator = allocator,
         ._kqueue_fd = kqueue_fd,
-        ._interrupt = interrupt,
     };
     return self;
 }
@@ -56,12 +51,7 @@ pub fn init(allocator: std.mem.Allocator) !*KqueuePoller {
 pub fn deinit(ptr: *anyopaque) void {
     const self: *KqueuePoller = @ptrCast(@alignCast(ptr));
     _ = c.close(self._kqueue_fd);
-    self._interrupt.deinit();
     self._allocator.destroy(self);
-}
-
-pub fn poller(self: *KqueuePoller) Poller {
-    return .{ .ptr = self, .vtable = &vtable };
 }
 
 fn wake(ptr: *anyopaque) !void {
@@ -113,17 +103,11 @@ fn wait(ptr: *anyopaque, buffer: *Poller.EventBuffer, timeout_ms: ?time.Duration
     return buffer[0..1];
 }
 
-fn interruptWait(ptr: *anyopaque) void {
-    const self: *KqueuePoller = @ptrCast(@alignCast(ptr));
-    self._interrupt.signal();
-}
-
-const vtable: Poller.VTable = .{
+pub const vtable: Poller.VTable = .{
     .add = native.add,
     .modify = native.modify,
     .remove = native.remove,
     .wait = wait,
     .wake = wake,
-    .interruptWait = interruptWait,
     .deinit = deinit,
 };

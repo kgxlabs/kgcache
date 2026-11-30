@@ -1,7 +1,6 @@
 const std = @import("std");
 const time = @import("../../time.zig");
 const Poller = @import("interface.zig");
-const WaitInterrupt = @import("wait_interrupt.zig");
 const native = @import("native.zig");
 
 const EPoller = @This();
@@ -10,20 +9,16 @@ const linux = std.os.linux;
 _allocator: std.mem.Allocator,
 _epoll_fd: std.posix.fd_t,
 _wake_fd: std.posix.fd_t,
-_interrupt: WaitInterrupt,
 
-pub fn init(allocator: std.mem.Allocator) !*EPoller {
+pub fn init(allocator: std.mem.Allocator, interrupt_reader: std.posix.fd_t) !*EPoller {
     // crete an epoll instance and close the descriptor if the process itself got replaced.
     const epoll_fd = try native.check(std.c.epoll_create1(linux.EPOLL.CLOEXEC));
     errdefer _ = std.c.close(epoll_fd);
     // create a single file descriptor which holds the increment int
     const wake_fd = try native.check(std.c.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
     errdefer _ = std.c.close(wake_fd);
-    // TODO: figure out if this needs to be generic or concrete or needs refactor
-    const interrupt = try WaitInterrupt.init();
-    errdefer interrupt.deinit();
 
-    for ([_]std.posix.fd_t{ wake_fd, interrupt.reader }) |fd| {
+    for ([_]std.posix.fd_t{ wake_fd, interrupt_reader }) |fd| {
         // event to tell if the descriptor is readable without having to wait
         var event: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .fd = fd } };
         // save it to kernel
@@ -35,7 +30,6 @@ pub fn init(allocator: std.mem.Allocator) !*EPoller {
         ._allocator = allocator,
         ._epoll_fd = epoll_fd,
         ._wake_fd = wake_fd,
-        ._interrupt = interrupt,
     };
     return self;
 }
@@ -44,12 +38,7 @@ pub fn deinit(ptr: *anyopaque) void {
     const self: *EPoller = @ptrCast(@alignCast(ptr));
     _ = std.c.close(self._epoll_fd);
     _ = std.c.close(self._wake_fd);
-    self._interrupt.deinit();
     self._allocator.destroy(self);
-}
-
-pub fn poller(self: *EPoller) Poller {
-    return .{ .ptr = self, .vtable = &vtable };
 }
 
 fn wake(ptr: *anyopaque) !void {
@@ -91,17 +80,11 @@ fn wait(ptr: *anyopaque, buffer: *Poller.EventBuffer, timeout_ms: ?time.Duration
     return buffer[0..1];
 }
 
-fn interruptWait(ptr: *anyopaque) void {
-    const self: *EPoller = @ptrCast(@alignCast(ptr));
-    self._interrupt.signal();
-}
-
-const vtable: Poller.VTable = .{
+pub const vtable: Poller.VTable = .{
     .add = native.add,
     .modify = native.modify,
     .remove = native.remove,
     .wait = wait,
     .wake = wake,
-    .interruptWait = interruptWait,
     .deinit = deinit,
 };
