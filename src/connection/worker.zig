@@ -83,7 +83,7 @@ pub fn init(config: InitConfig) !ClientWorker {
     const capacity = try CapacityCalculator.init(config.io, config.capacity, std.Io.Clock.awake.now(config.io));
     var admission = try Admission.init(config.io, config.allocator, config.admission);
     errdefer admission.deinit();
-    const poller = try Poller.init();
+    const poller = try Poller.init(config.allocator);
 
     return .{
         ._io = config.io,
@@ -176,6 +176,8 @@ pub fn requestStop(self: *ClientWorker) !void {
     self._admission.requestStop();
     if (self._thread == null) return;
 
+    // worker might be blocked in wait. If there is no timeout or no new events, it will be blocked indefinitely.
+    // That's why we need to wake it up immediately now
     self._poller.wake() catch |err| {
         self.interruptFailedWait();
         return err;
@@ -339,7 +341,11 @@ fn scheduleContinuation(self: *ClientWorker, session: *ClientSession, signals: C
 // served_wait_ns is the wait duration for the session just picked to run.
 // Each processing call gives a new wait sample. Pass null when no session was picked.
 fn recordReadyQueueTiming(self: *ClientWorker, served_wait_ns: ?std.Io.Duration, now_ns: std.Io.Timestamp) void {
-    self._capacity.recordReadyQueueTiming(self._ready.oldestTimestamp(), served_wait_ns, now_ns);
+    self._capacity.recordReadyQueueTiming(
+        self._ready.oldestTimestamp(),
+        served_wait_ns,
+        now_ns,
+    );
 }
 
 fn finishRun(self: *ClientWorker) void {
@@ -403,8 +409,42 @@ fn publishFatalFailure(self: *ClientWorker, err: anyerror, trace: ?*std.builtin.
 }
 
 fn interruptFailedWait(self: *ClientWorker) void {
-    _ = self;
-    @panic("ClientWorker.interruptFailedWait is not implemented");
+    self._poller.interruptWait();
+}
+
+test "requestStop interrupts the native wait and returns the original wake error" {
+    const Waiter = struct {
+        waiting: std.Io.Event = .unset,
+        notified: bool = false,
+
+        fn run(self: *@This(), poller: *Poller.Interface) void {
+            var buffer: Poller.Interface.EventBuffer = undefined;
+            self.waiting.set(std.testing.io);
+            const events = poller.wait(&buffer, 2000) catch return;
+            self.notified = events.len == 1 and events[0] == .worker_notified;
+        }
+
+        fn failWake(_: *anyopaque) !void {
+            return error.TestWakeFailed;
+        }
+    };
+
+    var worker: ClientWorker = undefined;
+    worker._admission._lock = .init(std.testing.io);
+    worker._admission._lifecycle = .running;
+    worker._poller = try Poller.init(std.testing.allocator);
+    defer worker._poller.deinit();
+    var vtable = worker._poller.vtable.*;
+    vtable.wake = Waiter.failWake;
+    worker._poller.vtable = &vtable;
+
+    var waiter: Waiter = .{};
+    worker._thread = try std.Thread.spawn(.{}, Waiter.run, .{ &waiter, &worker._poller });
+    defer worker.join();
+    waiter.waiting.waitUncancelable(std.testing.io);
+    try std.testing.expectError(error.TestWakeFailed, worker.requestStop());
+    worker.join();
+    try std.testing.expect(waiter.notified);
 }
 
 test "deinit refuses an unjoined worker thread before accessing resources" {
