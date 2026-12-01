@@ -235,8 +235,12 @@ fn nextPollTimeout(self: *ClientWorker, now_ns: std.Io.Timestamp) ?time.Duration
 
 // Round positive durations up to milliseconds and clamp to DurationMs range.
 fn timeoutUntil(next_check_ns: ?std.Io.Timestamp, now_ns: std.Io.Timestamp) ?time.DurationMs {
-    _ = .{ next_check_ns, now_ns };
-    @panic("ClientWorker.timeoutUntil is not implemented");
+    const deadline = next_check_ns orelse return null;
+    const remaining_ns = @as(i128, deadline.toNanoseconds()) - now_ns.toNanoseconds();
+    if (remaining_ns <= 0) return 0;
+
+    const timeout_ms = std.math.divCeil(i128, remaining_ns, std.time.ns_per_ms) catch unreachable;
+    return @intCast(@min(timeout_ms, std.math.maxInt(time.DurationMs)));
 }
 
 fn processPendingWithinBudget(self: *ClientWorker) void {
@@ -250,8 +254,8 @@ fn processPendingWithinBudget(self: *ClientWorker) void {
         const result = self.setupSession(&pending);
         const finished_at_ns = std.Io.Clock.awake.now(self._io);
         const elapsed_ns = started_at_ns.durationTo(finished_at_ns);
-        self._admission.finishSetup();
-        self._capacity.setupFinished(elapsed_ns, finished_at_ns);
+        self._admission.releaseSetupSlot();
+        self._capacity.recordSetupDuration(elapsed_ns, finished_at_ns);
 
         _ = result catch |err| {
             self.closeOwned(.{ .pending = &pending });
@@ -410,6 +414,26 @@ fn publishFatalFailure(self: *ClientWorker, err: anyerror, trace: ?*std.builtin.
 
 fn interruptFailedWait(self: *ClientWorker) void {
     self._poller.interruptWait();
+}
+
+test "timeoutUntil rounds future deadlines up and clamps to the poller timeout range" {
+    const now = std.Io.Timestamp.fromNanoseconds(123);
+    try std.testing.expectEqual(null, timeoutUntil(null, now));
+    try std.testing.expectEqual(0, timeoutUntil(now, now).?);
+    try std.testing.expectEqual(0, timeoutUntil(.zero, now).?);
+    try std.testing.expectEqual(1, timeoutUntil(now.addDuration(.fromNanoseconds(1)), now).?);
+    try std.testing.expectEqual(1, timeoutUntil(now.addDuration(.fromMilliseconds(1)), now).?);
+    try std.testing.expectEqual(2, timeoutUntil(now.addDuration(.fromNanoseconds(std.time.ns_per_ms + 1)), now).?);
+
+    const max_ms = std.math.maxInt(time.DurationMs);
+    const max_deadline = now.addDuration(.fromMilliseconds(max_ms));
+    try std.testing.expectEqual(max_ms, timeoutUntil(max_deadline, now).?);
+    try std.testing.expectEqual(max_ms, timeoutUntil(max_deadline.addDuration(.fromNanoseconds(1)), now).?);
+
+    const first = std.Io.Timestamp.fromNanoseconds(std.math.minInt(i96));
+    const last = std.Io.Timestamp.fromNanoseconds(std.math.maxInt(i96));
+    try std.testing.expectEqual(max_ms, timeoutUntil(last, first).?);
+    try std.testing.expectEqual(0, timeoutUntil(first, last).?);
 }
 
 test "requestStop interrupts the native wait and returns the original wake error" {

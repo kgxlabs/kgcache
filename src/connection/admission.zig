@@ -105,9 +105,12 @@ pub fn takeForSetup(self: *Admission) ?PendingSession {
     @panic("Admission.takeForSetup is not implemented");
 }
 
-pub fn finishSetup(self: *Admission) void {
-    _ = self;
-    @panic("Admission.finishSetup is not implemented");
+pub fn releaseSetupSlot(self: *Admission) void {
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+
+    std.debug.assert(self._initializing > 0);
+    self._initializing -= 1;
 }
 
 // Shutdown removal does not start setup or increase initializing.
@@ -161,6 +164,34 @@ pub fn markFailed(self: *Admission) void {
 pub fn markClosed(self: *Admission) void {
     _ = self;
     @panic("Admission.markClosed is not implemented");
+}
+
+test "releaseSetupSlot frees one setup slot and preserves connection ownership" {
+    var pending: [1]PendingSession = undefined;
+    var admission: Admission = .{
+        ._allocator = std.testing.allocator,
+        ._lock = Lock.init(std.testing.io),
+        ._limits = .{
+            .queue_limit = 1,
+            .connection_limit = 3,
+            .unfinished_setup_limit = 2,
+            .buffer_limit_bytes = 3,
+            .initial_buffer_bytes = 1,
+        },
+        ._lifecycle = .running,
+        ._pending = &pending,
+        ._initializing = 2,
+        ._owned = 2,
+        ._reserved_buffer_bytes = 2,
+    };
+    var expected = admission.snapshot();
+    try std.testing.expectEqual(error.UnfinishedSetupLimit, CapacityCalculator.checkHardLimits(expected).?);
+
+    admission.releaseSetupSlot();
+    expected.initializing = 1;
+    const after = admission.snapshot();
+    try std.testing.expectEqualDeep(expected, after);
+    try std.testing.expectEqual(null, CapacityCalculator.checkHardLimits(after));
 }
 
 test "requestStop closes admission before or after startup and preserves terminal states" {
