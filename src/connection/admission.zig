@@ -60,10 +60,11 @@ pub fn deinit(self: *Admission) void {
 pub fn snapshot(self: *Admission) CapacityCalculator.AdmissionView {
     var tx = self._lock.beginUncancelable();
     defer tx.end();
-    return self.snapshotLocked();
+    return self.readAdmissionView(&tx);
 }
 
-fn snapshotLocked(self: *const Admission) CapacityCalculator.AdmissionView {
+fn readAdmissionView(self: *const Admission, tx: *const Lock.Tx) CapacityCalculator.AdmissionView {
+    _ = tx;
     return .{
         .accepting = self._lifecycle == .running,
         .queued = self._len,
@@ -87,22 +88,16 @@ pub fn enqueue(self: *Admission, pending: *?PendingSession, now_ns: std.Io.Times
     var tx = self._lock.beginUncancelable();
     defer tx.end();
 
-    if (CapacityCalculator.checkHardLimits(self.snapshotLocked())) |err| return err;
+    if (CapacityCalculator.checkHardLimits(self.readAdmissionView(&tx))) |err| return err;
 
-    self.commitEnqueue(entry, now_ns);
+    self.commitEnqueue(&tx, entry, now_ns);
     pending.* = null;
 }
 
 // No allocation or callback. Commit the entry and resource counts together.
-fn commitEnqueue(self: *Admission, entry: PendingSession, now_ns: std.Io.Timestamp) void {
-    _ = .{ self, entry, now_ns };
+fn commitEnqueue(self: *Admission, tx: *const Lock.Tx, entry: PendingSession, now_ns: std.Io.Timestamp) void {
+    _ = .{ self, tx, entry, now_ns };
     @panic("Admission.commitEnqueue is not implemented");
-}
-
-// Queue removal and initializing increment must happen in the same transaction.
-pub fn takeForSetup(self: *Admission) ?PendingSession {
-    _ = self;
-    @panic("Admission.takeForSetup is not implemented");
 }
 
 pub fn releaseSetupSlot(self: *Admission) void {
@@ -115,8 +110,31 @@ pub fn releaseSetupSlot(self: *Admission) void {
 
 // Shutdown removal does not start setup or increase initializing.
 pub fn takeForClose(self: *Admission) ?PendingSession {
-    _ = self;
-    @panic("Admission.takeForClose is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    return self.popPending(&tx);
+}
+
+// Queue removal and initializing increment must happen in the same transaction.
+pub fn takeForSetup(self: *Admission) ?PendingSession {
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+
+    if (self._lifecycle != .running) return null;
+    const entry = self.popPending(&tx) orelse return null;
+    self._initializing += 1;
+    return entry;
+}
+
+fn popPending(self: *Admission, tx: *const Lock.Tx) ?PendingSession {
+    _ = tx;
+    if (self._len == 0) return null;
+
+    const entry = self._pending[self._head];
+    self._pending[self._head] = undefined;
+    self._head = (self._head + 1) % self._pending.len;
+    self._len -= 1;
+    return entry;
 }
 
 pub fn releaseOwned(self: *Admission, buffer_bytes: usize) void {
@@ -164,6 +182,53 @@ pub fn markFailed(self: *Admission) void {
 pub fn markClosed(self: *Admission) void {
     _ = self;
     @panic("Admission.markClosed is not implemented");
+}
+
+test "setup and shutdown take pending sessions in FIFO order across a ring wrap" {
+    const TestNetwork = @import("test_network.zig");
+    var budget = ServerBudget.init(std.testing.io, .{ .max_connections = 2, .max_buffer_bytes = 2 });
+    var pending: [2]PendingSession = undefined;
+    var admission: Admission = .{
+        ._allocator = std.testing.allocator,
+        ._lock = Lock.init(std.testing.io),
+        ._limits = .{ .queue_limit = 2, .connection_limit = 2, .unfinished_setup_limit = 2, .buffer_limit_bytes = 2, .initial_buffer_bytes = 1 },
+        ._lifecycle = .running,
+        ._pending = &pending,
+    };
+    try std.testing.expect(admission.takeForSetup() == null);
+    try std.testing.expectEqual(0, admission.snapshot().initializing);
+
+    for (&pending, [_]usize{ 2, 1 }) |*entry, id| {
+        entry.* = .{
+            .id = id,
+            .stream = TestNetwork.stream(id),
+            .enqueued_at_ns = .fromNanoseconds(id),
+            .server_reservation = .{ .budget = &budget, .buffer_bytes = 1 },
+            .worker_buffer_charge = 1,
+        };
+    }
+    const first = pending[1];
+    const second = pending[0];
+    admission._head = 1;
+    admission._len = 2;
+    admission._owned = 2;
+    admission._reserved_buffer_bytes = 2;
+    var expected = admission.snapshot();
+
+    try std.testing.expectEqual(first, admission.takeForSetup().?);
+    expected.queued = 1;
+    expected.initializing = 1;
+    expected.oldest_enqueued_at_ns = second.enqueued_at_ns;
+    try std.testing.expectEqualDeep(expected, admission.snapshot());
+
+    admission.requestStop();
+    try std.testing.expect(admission.takeForSetup() == null);
+    try std.testing.expectEqual(second, admission.takeForClose().?);
+    try std.testing.expect(admission.takeForClose() == null);
+    expected.accepting = false;
+    expected.queued = 0;
+    expected.oldest_enqueued_at_ns = null;
+    try std.testing.expectEqualDeep(expected, admission.snapshot());
 }
 
 test "releaseSetupSlot frees one setup slot and preserves connection ownership" {

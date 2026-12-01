@@ -113,11 +113,11 @@ pub fn evaluate(self: *CapacityCalculator, view: AdmissionView, now_ns: std.Io.T
     var tx = self._lock.beginUncancelable();
     defer tx.end();
 
-    return self.assessWorkerLoad(view, now_ns);
+    return self.assessWorkerLoad(&tx, view, now_ns);
 }
 
-fn assessWorkerLoad(self: *const CapacityCalculator, view: AdmissionView, now_ns: std.Io.Timestamp) Assessment {
-    const ready_delay_ns = self.readyDelay(now_ns);
+fn assessWorkerLoad(self: *const CapacityCalculator, tx: *const Lock.Tx, view: AdmissionView, now_ns: std.Io.Timestamp) Assessment {
+    const ready_delay_ns = self.readyDelay(tx, now_ns);
     const close_limit_ns: f64 = @floatFromInt(self._config.ready_close_limit_ns.toNanoseconds());
 
     if (ready_delay_ns >= close_limit_ns) return .{ .refused = error.ReadyDelayLimit };
@@ -133,7 +133,7 @@ fn assessWorkerLoad(self: *const CapacityCalculator, view: AdmissionView, now_ns
         if (uninterrupted_ns >= self._config.uninterrupted_work_limit_ns.toNanoseconds()) return .{ .refused = error.UninterruptedWorkLimit };
     }
 
-    const occupancy_pressure = self.projectedOccupancy(now_ns) / self._config.utilization_target;
+    const occupancy_pressure = self.projectedOccupancy(tx, now_ns) / self._config.utilization_target;
     const ready_target_ns: f64 = @floatFromInt(self._config.ready_target_ns.toNanoseconds());
     const ready_pressure = ready_delay_ns / ready_target_ns;
 
@@ -147,7 +147,8 @@ fn assessWorkerLoad(self: *const CapacityCalculator, view: AdmissionView, now_ns
     return .{ .allowed = @min(pressure, std.math.floatMax(f64)) };
 }
 
-fn projectedOccupancy(self: *const CapacityCalculator, now_ns: std.Io.Timestamp) f64 {
+fn projectedOccupancy(self: *const CapacityCalculator, tx: *const Lock.Tx, now_ns: std.Io.Timestamp) f64 {
+    _ = tx;
     const occupancy = self._state.occupancy;
     const age_ns: f64 = @floatFromInt(elapsedNanoseconds(occupancy.since_ns, now_ns));
     const tau_ns: f64 = @floatFromInt(self._config.occupancy_tau_ns.toNanoseconds());
@@ -189,12 +190,12 @@ pub fn setPhase(self: *CapacityCalculator, phase: Phase, now_ns: std.Io.Timestam
 
     if (phase != self._state.occupancy.phase) {
         self._state.occupancy = .{
-            .base = self.projectedOccupancy(now_ns),
+            .base = self.projectedOccupancy(&tx, now_ns),
             .since_ns = now_ns,
             .phase = phase,
         };
     }
-    self.updateRecoveryLocked(now_ns);
+    self.updateRecoveryState(&tx, now_ns);
 }
 
 pub fn recordSchedulerCheckpoint(self: *CapacityCalculator, now_ns: std.Io.Timestamp) void {
@@ -213,7 +214,7 @@ pub fn recordReadyQueueTiming(self: *CapacityCalculator, oldest_ready_since_ns: 
     const wait_ns: f64 = @floatFromInt(served_wait.toNanoseconds());
 
     // if what we just serve is longer waited, take that serve time
-    if (wait_ns > self.recentWaitPeak(now_ns)) {
+    if (wait_ns > self.recentWaitPeak(&tx, now_ns)) {
         self._state.recent_wait_peak = .{ .value_ns = wait_ns, .at_ns = now_ns };
     }
 }
@@ -226,19 +227,19 @@ pub fn recordSetupDuration(self: *CapacityCalculator, elapsed_ns: std.Io.Duratio
     const weight = self._config.setup_sample_weight;
     const previous_average_ns = self._state.average_setup_ns;
     self._state.average_setup_ns = (1 - weight) * previous_average_ns + weight * sample_ns;
-    self.updateRecoveryLocked(now_ns);
+    self.updateRecoveryState(&tx, now_ns);
 }
 
 pub fn updateRecovery(self: *CapacityCalculator, now_ns: std.Io.Timestamp) void {
     var tx = self._lock.beginUncancelable();
     defer tx.end();
 
-    self.updateRecoveryLocked(now_ns);
+    self.updateRecoveryState(&tx, now_ns);
 }
 
-fn updateRecoveryLocked(self: *CapacityCalculator, now_ns: std.Io.Timestamp) void {
+fn updateRecoveryState(self: *CapacityCalculator, tx: *const Lock.Tx, now_ns: std.Io.Timestamp) void {
     // Recent waits still count, even if no ready work is waiting now.
-    const ready_delay_ns = self.readyDelay(now_ns);
+    const ready_delay_ns = self.readyDelay(tx, now_ns);
     const recovery = &self._state.recovery;
 
     // Admission is open. If ready delay reaches the close limit,
@@ -278,16 +279,17 @@ fn updateRecoveryLocked(self: *CapacityCalculator, now_ns: std.Io.Timestamp) voi
 }
 
 // Project delay without changing the published ready head or recent peak.
-fn readyDelay(self: *const CapacityCalculator, now_ns: std.Io.Timestamp) f64 {
+fn readyDelay(self: *const CapacityCalculator, tx: *const Lock.Tx, now_ns: std.Io.Timestamp) f64 {
     const oldest_wait_ns: f64 = if (self._state.oldest_ready_since_ns) |since_ns|
         @floatFromInt(elapsedNanoseconds(since_ns, now_ns))
     else
         0;
-    return @max(oldest_wait_ns, self.recentWaitPeak(now_ns));
+    return @max(oldest_wait_ns, self.recentWaitPeak(tx, now_ns));
 }
 
 // calculates how much a past wait peak should count now. The value falls over time
-fn recentWaitPeak(self: *const CapacityCalculator, now_ns: std.Io.Timestamp) f64 {
+fn recentWaitPeak(self: *const CapacityCalculator, tx: *const Lock.Tx, now_ns: std.Io.Timestamp) f64 {
+    _ = tx;
     const peak = self._state.recent_wait_peak;
     const peak_age_ns: f64 = @floatFromInt(elapsedNanoseconds(peak.at_ns, now_ns));
     const peak_tau_ns: f64 = @floatFromInt(self._config.ready_peak_tau_ns.toNanoseconds());
@@ -307,7 +309,7 @@ pub fn nextUpdateAt(self: *CapacityCalculator, now_ns: std.Io.Timestamp) ?std.Io
     const min_closed_until = recovery.min_closed_until_ns orelse now_ns;
     const minimum_pending = min_closed_until.toNanoseconds() > now_ns.toNanoseconds();
     const reopen_limit_ns: f64 = @floatFromInt(self._config.ready_reopen_limit_ns.toNanoseconds());
-    const ready_delay_ns = self.readyDelay(now_ns);
+    const ready_delay_ns = self.readyDelay(&tx, now_ns);
     var next_check: std.Io.Timestamp = undefined;
 
     if (ready_delay_ns < reopen_limit_ns) {
@@ -320,7 +322,7 @@ pub fn nextUpdateAt(self: *CapacityCalculator, now_ns: std.Io.Timestamp) ?std.Io
         }
     } else if (self._state.oldest_ready_since_ns == null) {
         // if delay is still too high and there is no work in the ready queue, estimates when the peak wait time will decay below reopen limit
-        next_check = self.peakReopenAt(ready_delay_ns, reopen_limit_ns, now_ns);
+        next_check = self.peakReopenAt(&tx, ready_delay_ns, reopen_limit_ns, now_ns);
     } else {
         // Work still in the ready queue needs service before its wait can drop.
         return if (minimum_pending) min_closed_until else null;
@@ -332,7 +334,8 @@ pub fn nextUpdateAt(self: *CapacityCalculator, now_ns: std.Io.Timestamp) ?std.Io
     return next_check;
 }
 
-fn peakReopenAt(self: *const CapacityCalculator, peak_ns: f64, reopen_limit_ns: f64, now_ns: std.Io.Timestamp) std.Io.Timestamp {
+fn peakReopenAt(self: *const CapacityCalculator, tx: *const Lock.Tx, peak_ns: f64, reopen_limit_ns: f64, now_ns: std.Io.Timestamp) std.Io.Timestamp {
+    _ = tx;
     // At the reopen limit admission is still closed. Aim one float below it.
     const healthy_peak_ns = std.math.nextAfter(f64, reopen_limit_ns, 0);
     const tau_ns: f64 = @floatFromInt(self._config.ready_peak_tau_ns.toNanoseconds());
