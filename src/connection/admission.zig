@@ -157,12 +157,6 @@ pub fn lifecycle(self: *Admission) Lifecycle {
     @panic("Admission.lifecycle is not implemented");
 }
 
-// Return false if stop or failure won before startup completed.
-pub fn markRunning(self: *Admission) bool {
-    _ = self;
-    @panic("Admission.markRunning is not implemented");
-}
-
 pub fn requestStop(self: *Admission) void {
     var tx = self._lock.beginUncancelable();
     defer tx.end();
@@ -171,6 +165,12 @@ pub fn requestStop(self: *Admission) void {
         .not_started, .running => self._lifecycle = .stopping,
         .stopping, .failed, .closed => {},
     }
+}
+
+// Return false if stop or failure won before startup completed.
+pub fn markRunning(self: *Admission) bool {
+    _ = self;
+    @panic("Admission.markRunning is not implemented");
 }
 
 // Preserve a closed state. Repeated failure reports must not reopen admission.

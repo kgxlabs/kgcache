@@ -219,7 +219,9 @@ fn preparePending(self: *ConnectionManager, stream: std.Io.net.Stream) PrepareEr
     var reservation = budget.reserveNewSession(settings.worker_limits.initial_buffer_bytes) orelse {
         return error.BudgetExhausted;
     };
-    errdefer reservation.release();
+    errdefer reservation.release() catch |err| {
+        self._logger.err("connection manager: failed to release server reservation", err, @errorReturnTrace());
+    };
 
     return .{
         .id = try self.nextConnectionId(),
@@ -234,7 +236,9 @@ fn closeUnassigned(self: *ConnectionManager, pending: *?ClientWorker.PendingSess
     var entry = pending.* orelse return;
     pending.* = null;
     entry.stream.close(self._io);
-    entry.server_reservation.release();
+    entry.server_reservation.release() catch |err| {
+        self._logger.err("connection manager: failed to release server reservation", err, @errorReturnTrace());
+    };
 }
 
 fn createWorker(self: *ConnectionManager, worker_id: WorkerSelector.Interface.WorkerId, settings: CapacitySettings) !*ClientWorker {

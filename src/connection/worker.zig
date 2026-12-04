@@ -389,7 +389,9 @@ fn closeOwned(self: *ClientWorker, connection: OwnedConnection) void {
     };
     resources.stream.close(self._io);
     self._admission.releaseOwned(resources.worker_buffer_charge);
-    resources.server_reservation.release();
+    resources.server_reservation.release() catch |err| {
+        self._logger.err("connection: failed to release server reservation", err, @errorReturnTrace());
+    };
 }
 
 // Invalidate lookup/poller/registry membership and free session-owned storage.
