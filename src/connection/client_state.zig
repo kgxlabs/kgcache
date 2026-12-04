@@ -33,17 +33,27 @@ pub const LiveConfig = struct {
     metadata: Metadata,
 };
 
+// Detached holds command state only. Live also tracks a network connection.
 pub const InitConfig = union(enum) {
     detached,
     live: LiveConfig,
 };
 
-pub fn init(_: InitConfig) void {
-    @panic("ClientState.init is not implemented");
+pub fn init(config: InitConfig) ClientState {
+    return switch (config) {
+        .detached => .{},
+        .live => |live| .{ ._live_connection = .{
+            .metadata = live.metadata,
+            .registry = live.registry,
+            .report = ConnectionReport.init(live.io, live.allocator, live.metadata.registered_at),
+        } },
+    };
 }
 
-pub fn deinit(_: *ClientState) void {
-    @panic("ClientState.deinit is not implemented");
+// The registry must stop borrowing this state before it is freed.
+pub fn deinit(self: *ClientState) void {
+    if (self._live_connection) |*live| live.report.deinit();
+    self.* = undefined;
 }
 
 pub fn dbIndex(_: *const ClientState) u32 {
@@ -62,8 +72,9 @@ pub fn selectResp(_: *ClientState, _: protocol.Resp) void {
     @panic("ClientState.selectResp is not implemented");
 }
 
-pub fn connectionId(_: *const ClientState) ConnectionError!u64 {
-    @panic("ClientState.connectionId is not implemented");
+pub fn connectionId(self: *const ClientState) ConnectionError!u64 {
+    const live = self._live_connection orelse return error.MissingConnectionContext;
+    return live.metadata.id;
 }
 
 pub fn snapshotCurrent(_: *ClientState, _: std.Io, _: std.mem.Allocator) Error!Snapshot {

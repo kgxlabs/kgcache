@@ -7,6 +7,7 @@ const ClientState = @import("client_state.zig");
 const store = @import("../store.zig");
 const logging = @import("../logger.zig");
 const ServerBudget = @import("server_budget.zig");
+const socket_metadata = @import("socket_metadata.zig");
 
 const ClientSession = @This();
 
@@ -82,17 +83,27 @@ pub const InitConfig = struct {
     stream: std.Io.net.Stream,
     registry: *ClientRegistry,
     buffer_size: usize,
+    local_endpoint: ?std.Io.net.IpAddress = null,
 };
 
 pub fn init(config: InitConfig) !ClientSession {
+    const local_endpoint = config.local_endpoint orelse try socket_metadata.localEndpoint(config.io, config.stream.socket.handle);
     const buffer = InputBuffer.init(config.allocator, config.buffer_size) catch |err| {
         config.logger.err("connection: failed to allocate buffer", err, @errorReturnTrace());
         return err;
     };
 
-    const state = try ClientState.init(.{ .live = .{
+    const state = ClientState.init(.{ .live = .{
         .io = config.io,
         .allocator = config.allocator,
+        .registry = config.registry,
+        .metadata = .{
+            .id = config.id,
+            .peer_endpoint = config.stream.socket.address,
+            .local_endpoint = local_endpoint,
+            .descriptor = config.stream.socket.handle,
+            .registered_at = std.Io.Clock.awake.now(config.io),
+        },
     } });
 
     return .{
@@ -107,8 +118,11 @@ pub fn init(config: InitConfig) !ClientSession {
     };
 }
 
-pub fn deinit(_: *ClientSession) void {
-    @panic("ClientSession.deinit is not implemented");
+// Unregister before calling. Stream and reservations belong to the caller.
+pub fn deinit(self: *ClientSession) void {
+    self._state.deinit();
+    self._buffer.deinit(self._allocator);
+    self.* = undefined;
 }
 
 // Nonblocking worker service. Preserve partial input/output and command order.

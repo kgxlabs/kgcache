@@ -95,9 +95,18 @@ pub fn enqueue(self: *Admission, pending: *?PendingSession, now_ns: std.Io.Times
 }
 
 // No allocation or callback. Commit the entry and resource counts together.
-fn commitEnqueue(self: *Admission, tx: *const Lock.Tx, entry: PendingSession, now_ns: std.Io.Timestamp) void {
-    _ = .{ self, tx, entry, now_ns };
-    @panic("Admission.commitEnqueue is not implemented");
+fn commitEnqueue(self: *Admission, _: *const Lock.Tx, entry: PendingSession, now_ns: std.Io.Timestamp) void {
+    // enqueue checked all limits while holding this same lock.
+    const until_wrap = self._pending.len - self._head;
+    const tail = if (self._len < until_wrap) self._head + self._len else self._len - until_wrap;
+    var committed = entry;
+
+    committed.enqueued_at_ns = now_ns;
+    committed.worker_buffer_charge = self._limits.initial_buffer_bytes;
+    self._pending[tail] = committed;
+    self._len += 1;
+    self._owned += 1;
+    self._reserved_buffer_bytes += committed.worker_buffer_charge;
 }
 
 pub fn releaseSetupSlot(self: *Admission) void {
@@ -137,9 +146,16 @@ fn popPending(self: *Admission, tx: *const Lock.Tx) ?PendingSession {
     return entry;
 }
 
-pub fn releaseOwned(self: *Admission, buffer_bytes: usize) void {
-    _ = .{ self, buffer_bytes };
-    @panic("Admission.releaseOwned is not implemented");
+// The caller removes queue/setup membership before releasing ownership.
+// Rejection leaves both resource counts unchanged.
+pub fn recordConnectionClosed(self: *Admission, buffer_bytes: usize) error{InvalidOwnedRelease}!void {
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+
+    if (self._owned == 0 or buffer_bytes > self._reserved_buffer_bytes) return error.InvalidOwnedRelease;
+
+    self._owned -= 1;
+    self._reserved_buffer_bytes -= buffer_bytes;
 }
 
 pub fn tryReserveBuffer(self: *Admission, bytes: usize) bool {
@@ -286,4 +302,122 @@ test "requestStop closes admission before or after startup and preserves termina
         try std.testing.expectEqual(case.expected, admission._lifecycle);
         try std.testing.expect(!admission.snapshot().accepting);
     }
+}
+
+test "enqueue commits ownership and buffer charges across a ring wrap" {
+    const testing = std.testing;
+    const TestNetwork = @import("test_network.zig");
+    var budget = ServerBudget.init(testing.io, .{ .max_connections = 3, .max_buffer_bytes = 12 });
+    var slots: [2]PendingSession = undefined;
+    var admission: Admission = .{
+        ._allocator = testing.allocator,
+        ._lock = Lock.init(testing.io),
+        ._limits = .{ .queue_limit = 2, .connection_limit = 3, .unfinished_setup_limit = 3, .buffer_limit_bytes = 12, .initial_buffer_bytes = 4 },
+        ._lifecycle = .running,
+        ._pending = &slots,
+        ._head = 1,
+    };
+    for (0..2) |index| {
+        var pending: ?PendingSession = .{
+            .id = index + 1,
+            .stream = TestNetwork.stream(index + 1),
+            .enqueued_at_ns = .zero,
+            .server_reservation = budget.reserveNewSession(4).?,
+            .worker_buffer_charge = 0,
+        };
+        const original = pending.?;
+        const now: std.Io.Timestamp = .fromNanoseconds(10 + index);
+        try admission.enqueue(&pending, now);
+        try testing.expectEqual(null, pending);
+        var expected = original;
+        expected.enqueued_at_ns = now;
+        expected.worker_buffer_charge = 4;
+        try testing.expectEqualDeep(expected, slots[1 - index]);
+        const view = admission.snapshot();
+        try testing.expectEqual(index + 1, view.queued);
+        try testing.expectEqual(index + 1, view.owned);
+        try testing.expectEqual((index + 1) * 4, view.reserved_buffer_bytes);
+        try testing.expectEqual(0, view.initializing);
+        try testing.expectEqual(std.Io.Timestamp.fromNanoseconds(10), view.oldest_enqueued_at_ns.?);
+    }
+
+    var rejected: ?PendingSession = .{
+        .id = 3,
+        .stream = TestNetwork.stream(3),
+        .enqueued_at_ns = .zero,
+        .server_reservation = budget.reserveNewSession(4).?,
+        .worker_buffer_charge = 0,
+    };
+    const original = rejected;
+    const before = admission.snapshot();
+    try testing.expectError(error.IncomingQueueFull, admission.enqueue(&rejected, .fromNanoseconds(12)));
+    try testing.expectEqualDeep(original, rejected);
+    try testing.expectEqualDeep(before, admission.snapshot());
+    try rejected.?.server_reservation.release();
+
+    var first = admission.takeForSetup().?;
+    var second = admission.takeForClose().?;
+    try testing.expectEqual(1, first.id);
+    try testing.expectEqual(2, second.id);
+    try first.server_reservation.release();
+    try second.server_reservation.release();
+}
+
+test "recordConnectionClosed returns connection and buffer capacity without changing setup state" {
+    const testing = std.testing;
+    var slots: [1]PendingSession = undefined;
+    var admission: Admission = .{
+        ._allocator = testing.allocator,
+        ._lock = Lock.init(testing.io),
+        ._limits = .{ .queue_limit = 1, .connection_limit = 3, .unfinished_setup_limit = 2, .buffer_limit_bytes = 8, .initial_buffer_bytes = 3 },
+        ._lifecycle = .running,
+        ._pending = &slots,
+        ._owned = 3,
+        ._initializing = 1,
+        ._reserved_buffer_bytes = 8,
+    };
+    var expected = admission.snapshot();
+    try testing.expectEqual(error.WorkerConnectionLimit, CapacityCalculator.checkHardLimits(expected).?);
+
+    try admission.recordConnectionClosed(3);
+    expected.owned = 2;
+    expected.reserved_buffer_bytes = 5;
+    try testing.expectEqualDeep(expected, admission.snapshot());
+    try testing.expectEqual(null, CapacityCalculator.checkHardLimits(admission.snapshot()));
+
+    try admission.recordConnectionClosed(0);
+    expected.owned = 1;
+    try testing.expectEqualDeep(expected, admission.snapshot());
+
+    admission.releaseSetupSlot();
+    try admission.recordConnectionClosed(5);
+    expected.initializing = 0;
+    expected.owned = 0;
+    expected.reserved_buffer_bytes = 0;
+    try testing.expectEqualDeep(expected, admission.snapshot());
+}
+
+test "recordConnectionClosed rejects invalid releases without changing accounting" {
+    const testing = std.testing;
+    var slots: [1]PendingSession = undefined;
+    var admission: Admission = .{
+        ._allocator = testing.allocator,
+        ._lock = Lock.init(testing.io),
+        ._limits = .{ .queue_limit = 1, .connection_limit = 1, .unfinished_setup_limit = 1, .buffer_limit_bytes = 5, .initial_buffer_bytes = 5 },
+        ._lifecycle = .stopping,
+        ._pending = &slots,
+        ._owned = 1,
+        ._reserved_buffer_bytes = 5,
+    };
+    const before = admission.snapshot();
+    try testing.expectError(error.InvalidOwnedRelease, admission.recordConnectionClosed(6));
+    try testing.expectEqualDeep(before, admission.snapshot());
+    try testing.expectError(error.InvalidOwnedRelease, admission.recordConnectionClosed(std.math.maxInt(usize)));
+    try testing.expectEqualDeep(before, admission.snapshot());
+
+    try admission.recordConnectionClosed(5);
+    const empty = admission.snapshot();
+    try testing.expectError(error.InvalidOwnedRelease, admission.recordConnectionClosed(0));
+    try testing.expectError(error.InvalidOwnedRelease, admission.recordConnectionClosed(1));
+    try testing.expectEqualDeep(empty, admission.snapshot());
 }

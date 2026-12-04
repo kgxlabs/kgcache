@@ -24,17 +24,26 @@ pub fn init(
 }
 
 pub fn register(
-    _: *ClientRegistry,
-    _: *ClientState,
+    self: *ClientRegistry,
+    client: *ClientState,
 ) RegisterError!void {
-    @panic("ClientRegistry.register is not implemented");
+    const id = try client.connectionId();
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+
+    const entry = try self._clients.getOrPut(id);
+    if (entry.found_existing) return error.DuplicateConnectionId;
+
+    entry.value_ptr.* = client;
 }
 
 pub fn unregister(
-    _: *ClientRegistry,
-    _: u64,
+    self: *ClientRegistry,
+    id: u64,
 ) void {
-    @panic("ClientRegistry.unregister is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    _ = self._clients.remove(id);
 }
 
 pub fn snapshotLive(
@@ -45,6 +54,8 @@ pub fn snapshotLive(
     @panic("ClientRegistry.snapshotLive is not implemented");
 }
 
-pub fn deinit(_: *ClientRegistry) void {
-    @panic("ClientRegistry.deinit is not implemented");
+// Call after all users have stopped. Client allocations belong to sessions.
+pub fn deinit(self: *ClientRegistry) void {
+    self._clients.deinit();
+    self.* = undefined;
 }
