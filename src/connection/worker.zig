@@ -337,7 +337,6 @@ fn recordReadyEvents(self: *ClientWorker, events: []const Poller.Interface.Event
         }
     }
 
-    // ready queue is still empty at this point, so null serve time yet
     self.recordReadyQueueTiming(null, now_ns);
 }
 
@@ -362,10 +361,7 @@ fn processReadyWithinBudget(self: *ClientWorker) void {
 
         switch (outcome) {
             .runnable => |signals| self.scheduleContinuation(ready_session.session, signals),
-            .waiting => |watch_options| self._poller.modify(ready_session.session.stream(), .{
-                .read = watch_options.read,
-                .write = watch_options.write,
-            }) catch |err| {
+            .waiting => |watch_options| self.waitForReadiness(ready_session.session, watch_options) catch |err| {
                 self.closeConnection(.{ .session = ready_session.session }) catch |close_err| {
                     self.reportFatalWorkerFailure(close_err, @errorReturnTrace());
                     return;
@@ -378,6 +374,12 @@ fn processReadyWithinBudget(self: *ClientWorker) void {
             },
         }
     }
+}
+
+fn waitForReadiness(self: *ClientWorker, session: *ClientSession, options: ClientSession.WatchOptions) !void {
+    if (!options.read and !options.write) return error.NoReadinessInterest;
+
+    try self._poller.modify(session.stream(), .{ .read = options.read, .write = options.write });
 }
 
 fn scheduleContinuation(self: *ClientWorker, session: *ClientSession, signals: ClientSession.ReadySignals) void {
@@ -490,6 +492,42 @@ fn publishFatalFailure(self: *ClientWorker, err: anyerror, trace: ?*std.builtin.
 
 fn interruptFailedWait(self: *ClientWorker) void {
     self._poller.interruptWait();
+}
+
+test "worker readiness ignores stale tokens and merges live session events" {
+    var worker: ClientWorker = undefined;
+    worker._sessions = .init(std.testing.allocator);
+    defer worker._sessions.deinit();
+    worker._ready = .{};
+    worker._capacity._lock = .init(std.testing.io);
+    var session: ClientSession = undefined;
+    session._ready = .{};
+    try worker._sessions.put(2, &session);
+
+    const events: []const Poller.Interface.Event = &.{
+        .worker_notified,
+        .{ .socket_ready = .{ .token = 1, .readable = true } },
+        .{ .socket_ready = .{ .token = 2, .readable = true } },
+        .{ .socket_ready = .{ .token = 2, .writable = true, .read_closed = true, .has_error = true } },
+    };
+    worker.recordReadyEvents(events, .zero);
+    try std.testing.expectEqual(std.Io.Timestamp.zero, worker._capacity._state.oldest_ready_since_ns.?);
+    const ready = worker._ready.pop().?;
+    try std.testing.expectEqual(&session, ready.session);
+    try std.testing.expect(ready.signals.readable and ready.signals.writable);
+    try std.testing.expect(ready.signals.read_closed and ready.signals.has_error);
+    try std.testing.expect(worker._ready.isEmpty());
+
+    _ = worker._sessions.remove(2);
+    worker.recordReadyEvents(events, .zero);
+    try std.testing.expect(worker._ready.isEmpty());
+    try std.testing.expectEqual(null, worker._capacity._state.oldest_ready_since_ns);
+}
+
+test "worker readiness rejects waiting without a resume source" {
+    var worker: ClientWorker = undefined;
+    var session: ClientSession = undefined;
+    try std.testing.expectError(error.NoReadinessInterest, worker.waitForReadiness(&session, .{ .read = false, .write = false }));
 }
 
 test "timeoutUntil rounds future deadlines up and clamps to the poller timeout range" {
