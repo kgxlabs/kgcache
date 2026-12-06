@@ -48,6 +48,8 @@ test {
     _ = @import("connection/manager_tests.zig");
     _ = @import("connection/admission.zig");
     _ = @import("connection/poller.zig");
+    _ = @import("connection/poller_tests.zig");
+    _ = @import("connection/ready_queue_tests.zig");
     _ = @import("connection/capacity_tests.zig");
     _ = @import("connection/worker_selector/linear_scan_tests.zig");
     _ = @import("connection/report_tests.zig");
