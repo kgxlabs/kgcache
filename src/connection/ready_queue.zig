@@ -35,32 +35,34 @@ pub fn push(self: *ReadyQueue, session: *ClientSession, signals: ClientSession.R
 
 // Unlink and capture signals before processing.
 // Assign a new timestamp when the session is queued again.
-pub fn pop(self: *ReadyQueue) ?ReadySession {
+pub fn pop(self: *ReadyQueue) !?ReadySession {
     const session = self._head orelse return null;
     const ready: ReadySession = .{
         .session = session,
         .ready_since_ns = session._ready.since_ns.?,
         .signals = session._ready.signals,
     };
-    self.remove(session);
+    try self.remove(session);
     return ready;
 }
 
-pub fn remove(self: *ReadyQueue, session: *ClientSession) void {
+// Validate endpoints before changing links. Errors leave the queue unchanged.
+pub fn remove(self: *ReadyQueue, session: *ClientSession) !void {
     const ready = &session._ready;
     if (ready.since_ns == null) return;
+
+    if (ready.previous == null and self._head != session) return error.InvalidReadyQueueState;
+    if (ready.next == null and self._tail != session) return error.InvalidReadyQueueState;
 
     if (ready.previous) |previous| {
         previous._ready.next = ready.next;
     } else {
-        std.debug.assert(self._head == session);
         self._head = ready.next;
     }
 
     if (ready.next) |next| {
         next._ready.previous = ready.previous;
     } else {
-        std.debug.assert(self._tail == session);
         self._tail = ready.previous;
     }
     ready.* = .{};

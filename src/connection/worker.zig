@@ -225,7 +225,7 @@ pub fn run(self: *ClientWorker) !void {
 
         if (self._admission.lifecycle() != .running) break;
         self.processPendingWithinBudget();
-        self.processReadyWithinBudget();
+        try self.processReadyWithinBudget();
     }
 }
 
@@ -340,11 +340,11 @@ fn recordReadyEvents(self: *ClientWorker, events: []const Poller.Interface.Event
     self.recordReadyQueueTiming(null, now_ns);
 }
 
-fn processReadyWithinBudget(self: *ClientWorker) void {
+fn processReadyWithinBudget(self: *ClientWorker) !void {
     for (0..self._scheduling.process_calls_per_pass) |_| {
         if (self._admission.lifecycle() != .running) break;
 
-        const ready_session = self._ready.pop() orelse break;
+        const ready_session = try self._ready.pop() orelse break;
         const now_ns = std.Io.Clock.awake.now(self._io);
         const served_wait_ns = ready_session.ready_since_ns.durationTo(now_ns);
         self.recordReadyQueueTiming(served_wait_ns, now_ns);
@@ -446,7 +446,7 @@ fn closeConnection(self: *ClientWorker, connection: OwnedConnection) !void {
     try self._admission.recordConnectionClosed(resources.worker_buffer_charge);
 }
 
-fn detachSession(self: *ClientWorker, session: *ClientSession) error{ MissingConnectionContext, InvalidSessionOwnership }!OwnedResources {
+fn detachSession(self: *ClientWorker, session: *ClientSession) !OwnedResources {
     const reservation = session._server_reservation orelse return error.InvalidSessionOwnership;
     const session_id = try session._state.connectionId();
     const registered = self._sessions.get(session_id) orelse return error.InvalidSessionOwnership;
@@ -458,7 +458,7 @@ fn detachSession(self: *ClientWorker, session: *ClientSession) error{ MissingCon
         .worker_buffer_charge = session._worker_buffer_charge,
     };
 
-    self._ready.remove(session);
+    try self._ready.remove(session);
     self.recordReadyQueueTiming(null, std.Io.Clock.awake.now(self._io));
 
     // Stale poll events must no longer resolve to this session.
@@ -512,7 +512,7 @@ test "worker readiness ignores stale tokens and merges live session events" {
     };
     worker.recordReadyEvents(events, .zero);
     try std.testing.expectEqual(std.Io.Timestamp.zero, worker._capacity._state.oldest_ready_since_ns.?);
-    const ready = worker._ready.pop().?;
+    const ready = (try worker._ready.pop()).?;
     try std.testing.expectEqual(&session, ready.session);
     try std.testing.expect(ready.signals.readable and ready.signals.writable);
     try std.testing.expect(ready.signals.read_closed and ready.signals.has_error);
