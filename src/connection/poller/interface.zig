@@ -16,13 +16,16 @@ pub const WatchOptions = struct {
     write: bool,
 };
 
-pub const EventBuffer = [64]Event;
+// TODO: bechmark different values to see which is more efficient https://github.com/kgxlabs/kgcache/issues/288
+pub const event_capacity = 64;
+pub const EventBuffer = [event_capacity]Event;
 pub const Event = union(enum) {
     worker_notified,
     socket_ready: SocketReady,
 
     pub const SocketReady = struct {
         token: u64,
+        // Readiness reported by the poller for this event.
         readable: bool = false,
         writable: bool = false,
         // The read side reported closure. Buffered data may still remain.
@@ -33,6 +36,7 @@ pub const Event = union(enum) {
 };
 
 pub const VTable = struct {
+    // Socket operations run on the owning worker. add rolls back partial watches on failure.
     add: *const fn (*anyopaque, std.Io.net.Stream, ClientSession.SessionId, WatchOptions) anyerror!void,
     modify: *const fn (*anyopaque, std.Io.net.Stream, WatchOptions) anyerror!void,
     remove: *const fn (*anyopaque, std.Io.net.Stream) anyerror!void,
