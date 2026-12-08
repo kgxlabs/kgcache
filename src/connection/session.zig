@@ -128,24 +128,50 @@ pub fn deinit(self: *ClientSession) void {
 // Nonblocking worker service. Preserve partial input/output and command order.
 // The existing blocking serve method is not used by the fixed-worker scheduler.
 pub fn process(self: *ClientSession, signals: ReadySignals, budget: ProcessingBudget) anyerror!ProcessingOutcome {
-    _ = .{ self, signals, budget };
-    @panic("ClientSession.process is not implemented");
-}
+    const buffer = &self._buffer;
+    const client_state = self.clientState();
 
-pub fn stream(self: *const ClientSession) std.Io.net.Stream {
-    return self._stream;
-}
+    // TODO: implement algorithm from budget params
+    const within_budget = true;
+    // TODO: figure out how to inject this
+    const stop_requested = false;
 
-pub fn serve(self: *ClientSession, stop_requested: *const std.atomic.Value(bool)) void {
-    if (stop_requested.load(.acquire)) return;
+    while (within_budget) {
+        if (stop_requested) return;
 
-    self.handleConnection(stop_requested) catch |err| {
-        self._logger.err("connection: request handling failed", err, @errorReturnTrace());
-    };
-}
+        if (buffer.read_pos == buffer.write_pos) {
+            buffer.read_pos = 0;
+            buffer.write_pos = 0;
+        }
+        buffer.assertValid();
 
-pub fn clientState(self: *ClientSession) *ClientState {
-    return &self._state;
+        if (buffer.write_pos == buffer.bytes.len and buffer.read_pos > 0) {
+            // The previous frame scopes have released all input borrowers.
+            const pending_len = buffer.write_pos - buffer.read_pos;
+            @memmove(buffer.bytes[0..pending_len], buffer.bytes[buffer.read_pos..buffer.write_pos]);
+            buffer.read_pos = 0;
+            buffer.write_pos = pending_len;
+            buffer.assertValid();
+        }
+
+        var connection_writer: ConnectionWriter = .{
+            .io = self._io,
+            .descriptor = self._stream.socket.handle,
+            .client_state = client_state,
+        };
+
+        if (buffer.write_pos == buffer.bytes.len) {
+            buffer.grow(self._allocator) catch |err| {
+                if (err == error.OutOfMemory) {
+                    self._logger.err("connection: input buffer growth failed", err, @errorReturnTrace());
+                    _ = writeResponse(self._logger, client_state.resp(), &connection_writer, .{ .error_reply = internal_error_message }, stop_requested);
+                } else {
+                    _ = writeResponse(self._logger, client_state.resp(), &connection_writer, .{ .error_reply = parseErrorResponse(err) }, stop_requested);
+                }
+                return;
+            };
+        }
+    }
 }
 
 // TODO: re-implement for worker progress and backpressure
@@ -264,6 +290,22 @@ fn handleConnection(self: *ClientSession, stop_requested: *const std.atomic.Valu
             buffer.assertValid();
         }
     }
+}
+
+pub fn stream(self: *const ClientSession) std.Io.net.Stream {
+    return self._stream;
+}
+
+pub fn serve(self: *ClientSession, stop_requested: *const std.atomic.Value(bool)) void {
+    if (stop_requested.load(.acquire)) return;
+
+    self.handleConnection(stop_requested) catch |err| {
+        self._logger.err("connection: request handling failed", err, @errorReturnTrace());
+    };
+}
+
+pub fn clientState(self: *ClientSession) *ClientState {
+    return &self._state;
 }
 
 fn handleCompleteFrame(
