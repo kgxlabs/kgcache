@@ -41,3 +41,35 @@ pub fn writeSome(fd: std.Io.net.Socket.Handle, segments: []const []const u8, max
     _ = max_bytes;
     @panic("transport.writeSome is not implemented");
 }
+
+// Sessions can replace both attempts with a scripted transport.
+pub const Interface = struct {
+    ptr: ?*anyopaque = null,
+    vtable: *const VTable = &native_vtable,
+
+    pub const VTable = struct {
+        read: *const fn (?*anyopaque, std.Io.net.Socket.Handle, []u8) ReadError!usize,
+        write: *const fn (?*anyopaque, std.Io.net.Socket.Handle, []const []const u8, usize) WriteError!usize,
+    };
+
+    pub fn read(self: *const Interface, fd: std.Io.net.Socket.Handle, destination: []u8) ReadError!usize {
+        return self.vtable.read(self.ptr, fd, destination);
+    }
+
+    pub fn write(self: *const Interface, fd: std.Io.net.Socket.Handle, segments: []const []const u8, max_bytes: usize) WriteError!usize {
+        return self.vtable.write(self.ptr, fd, segments, max_bytes);
+    }
+};
+
+const native_vtable: Interface.VTable = .{
+    .read = nativeRead,
+    .write = nativeWrite,
+};
+
+fn nativeRead(_: ?*anyopaque, fd: std.Io.net.Socket.Handle, destination: []u8) ReadError!usize {
+    return readSome(fd, destination);
+}
+
+fn nativeWrite(_: ?*anyopaque, fd: std.Io.net.Socket.Handle, segments: []const []const u8, max_bytes: usize) WriteError!usize {
+    return writeSome(fd, segments, max_bytes);
+}
