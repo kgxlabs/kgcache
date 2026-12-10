@@ -15,8 +15,20 @@ pub const Limits = struct {
     initial_buffer_bytes: usize,
 
     pub fn validate(self: Limits) error{InvalidAdmissionLimits}!void {
-        _ = self;
-        @panic("Admission.Limits.validate is not implemented");
+        const queue_limit_is_zero = self.queue_limit == 0;
+        const queue_exceeds_setup_limit = self.queue_limit > self.unfinished_setup_limit;
+        const setup_exceeds_connection_limit = self.unfinished_setup_limit > self.connection_limit;
+        const buffer_limit_is_zero = self.buffer_limit_bytes == 0;
+        const initial_buffer_exceeds_limit = self.initial_buffer_bytes > self.buffer_limit_bytes;
+
+        if (queue_limit_is_zero or
+            queue_exceeds_setup_limit or
+            setup_exceeds_connection_limit or
+            buffer_limit_is_zero or
+            initial_buffer_exceeds_limit)
+        {
+            return error.InvalidAdmissionLimits;
+        }
     }
 };
 
@@ -52,9 +64,23 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, limits: Limits) !Admission
 }
 
 // Call after all owned connections have been settled and the thread has joined.
-pub fn deinit(self: *Admission) void {
-    _ = self;
-    @panic("Admission.deinit is not implemented");
+// Rejection leaves the admission state and allocation intact.
+pub fn deinit(self: *Admission) !void {
+    const has_pending_sessions = self._len != 0;
+    const has_owned_connections = self._owned != 0;
+    const has_active_setups = self._initializing != 0;
+    const has_reserved_buffers = self._reserved_buffer_bytes != 0;
+
+    if (has_pending_sessions or
+        has_owned_connections or
+        has_active_setups or
+        has_reserved_buffers)
+    {
+        return error.AdmissionNotDrained;
+    }
+
+    self._allocator.free(self._pending);
+    self.* = undefined;
 }
 
 pub fn snapshot(self: *Admission) CapacityCalculator.AdmissionView {
@@ -109,11 +135,11 @@ fn commitEnqueue(self: *Admission, _: *const Lock.Tx, entry: PendingSession, now
     self._reserved_buffer_bytes += committed.worker_buffer_charge;
 }
 
-pub fn releaseSetupSlot(self: *Admission) void {
+pub fn releaseSetupSlot(self: *Admission) !void {
     var tx = self._lock.beginUncancelable();
     defer tx.end();
 
-    std.debug.assert(self._initializing > 0);
+    if (self._initializing == 0) return error.InvalidSetupRelease;
     self._initializing -= 1;
 }
 
@@ -159,18 +185,24 @@ pub fn recordConnectionClosed(self: *Admission, buffer_bytes: usize) error{Inval
 }
 
 pub fn tryReserveBuffer(self: *Admission, bytes: usize) bool {
-    _ = .{ self, bytes };
-    @panic("Admission.tryReserveBuffer is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    if (bytes > self._limits.buffer_limit_bytes - self._reserved_buffer_bytes) return false;
+    self._reserved_buffer_bytes += bytes;
+    return true;
 }
 
-pub fn releaseBuffer(self: *Admission, bytes: usize) void {
-    _ = .{ self, bytes };
-    @panic("Admission.releaseBuffer is not implemented");
+pub fn releaseBuffer(self: *Admission, bytes: usize) !void {
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    if (bytes > self._reserved_buffer_bytes) return error.InvalidBufferRelease;
+    self._reserved_buffer_bytes -= bytes;
 }
 
 pub fn lifecycle(self: *Admission) Lifecycle {
-    _ = self;
-    @panic("Admission.lifecycle is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    return self._lifecycle;
 }
 
 pub fn requestStop(self: *Admission) void {
@@ -185,19 +217,24 @@ pub fn requestStop(self: *Admission) void {
 
 // Return false if stop or failure won before startup completed.
 pub fn markRunning(self: *Admission) bool {
-    _ = self;
-    @panic("Admission.markRunning is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    if (self._lifecycle != .not_started) return false;
+    self._lifecycle = .running;
+    return true;
 }
 
 // Preserve a closed state. Repeated failure reports must not reopen admission.
 pub fn markFailed(self: *Admission) void {
-    _ = self;
-    @panic("Admission.markFailed is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    if (self._lifecycle != .closed) self._lifecycle = .failed;
 }
 
 pub fn markClosed(self: *Admission) void {
-    _ = self;
-    @panic("Admission.markClosed is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+    self._lifecycle = .closed;
 }
 
 test "setup and shutdown take pending sessions in FIFO order across a ring wrap" {
@@ -268,11 +305,44 @@ test "releaseSetupSlot frees one setup slot and preserves connection ownership" 
     var expected = admission.snapshot();
     try std.testing.expectEqual(error.UnfinishedSetupLimit, CapacityCalculator.checkHardLimits(expected).?);
 
-    admission.releaseSetupSlot();
+    try admission.releaseSetupSlot();
     expected.initializing = 1;
     const after = admission.snapshot();
     try std.testing.expectEqualDeep(expected, after);
     try std.testing.expectEqual(null, CapacityCalculator.checkHardLimits(after));
+
+    try admission.releaseSetupSlot();
+    expected.initializing = 0;
+    try std.testing.expectEqualDeep(expected, admission.snapshot());
+    try std.testing.expectError(error.InvalidSetupRelease, admission.releaseSetupSlot());
+    try std.testing.expectEqualDeep(expected, admission.snapshot());
+}
+
+test "releaseBuffer rejects excess bytes and preserves ownership" {
+    const testing = std.testing;
+    var slots: [1]PendingSession = undefined;
+    var admission: Admission = .{
+        ._allocator = testing.allocator,
+        ._lock = Lock.init(testing.io),
+        ._limits = .{ .queue_limit = 1, .connection_limit = 1, .unfinished_setup_limit = 1, .buffer_limit_bytes = 5, .initial_buffer_bytes = 5 },
+        ._pending = &slots,
+        ._owned = 1,
+        ._reserved_buffer_bytes = 5,
+    };
+    var expected = admission.snapshot();
+    try testing.expectError(error.InvalidBufferRelease, admission.releaseBuffer(6));
+    try testing.expectError(error.InvalidBufferRelease, admission.releaseBuffer(std.math.maxInt(usize)));
+    try testing.expectEqualDeep(expected, admission.snapshot());
+
+    try admission.releaseBuffer(2);
+    expected.reserved_buffer_bytes = 3;
+    try testing.expectEqualDeep(expected, admission.snapshot());
+    try admission.releaseBuffer(3);
+    try admission.releaseBuffer(0);
+    expected.reserved_buffer_bytes = 0;
+    try testing.expectEqualDeep(expected, admission.snapshot());
+    try testing.expectError(error.InvalidBufferRelease, admission.releaseBuffer(1));
+    try testing.expectEqualDeep(expected, admission.snapshot());
 }
 
 test "requestStop closes admission before or after startup and preserves terminal states" {
@@ -389,7 +459,7 @@ test "recordConnectionClosed returns connection and buffer capacity without chan
     expected.owned = 1;
     try testing.expectEqualDeep(expected, admission.snapshot());
 
-    admission.releaseSetupSlot();
+    try admission.releaseSetupSlot();
     try admission.recordConnectionClosed(5);
     expected.initializing = 0;
     expected.owned = 0;

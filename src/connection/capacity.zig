@@ -21,8 +21,15 @@ pub const Config = struct {
     recovery_window_ns: std.Io.Duration,
 
     pub fn validate(self: Config) error{InvalidCapacityConfig}!void {
-        _ = self;
-        @panic("CapacityCalculator.Config.validate is not implemented");
+        if (!(self.utilization_target > 0 and self.utilization_target <= 1) or
+            !(self.setup_sample_weight > 0 and self.setup_sample_weight <= 1)) return error.InvalidCapacityConfig;
+
+        for ([_]std.Io.Duration{ self.occupancy_tau_ns, self.ready_target_ns, self.ready_peak_tau_ns, self.ready_reopen_limit_ns, self.setup_wait_limit_ns, self.uninterrupted_work_limit_ns, self.setup_horizon_ns, self.initial_setup_cost_ns }) |duration| {
+            if (duration.nanoseconds <= 0) return error.InvalidCapacityConfig;
+        }
+
+        if (self.ready_close_limit_ns.nanoseconds <= self.ready_reopen_limit_ns.nanoseconds or
+            self.min_closed_time_ns.nanoseconds < 0 or self.recovery_window_ns.nanoseconds < 0) return error.InvalidCapacityConfig;
     }
 };
 

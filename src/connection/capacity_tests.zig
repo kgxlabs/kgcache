@@ -418,7 +418,7 @@ fn expectRecovery(capacity: *CapacityCalculator, closed: bool, min_closed_until_
     try testing.expectEqual(healthy_since, recovery.healthy_since_ns);
 }
 
-fn fixture() CapacityCalculator {
+pub fn fixture() CapacityCalculator {
     return .{
         ._config = .{
             .utilization_target = 0.8,
