@@ -356,9 +356,51 @@ fn reserveBuffer(self: *ClientSession, size: usize) error{BufferLimit}!void {
 
 fn releaseBuffer(self: *ClientSession, size: usize) void {
     const reservation = if (self._server_reservation) |*reservation| reservation else return;
-    self._admission.?.releaseBuffer(size);
+    self._admission.?.releaseBuffer(size) catch |err| {
+        self._lifecycle = .finished;
+        self._admission.?.markFailed();
+        self._logger.err("connection: failed to release worker buffer reservation", err, @errorReturnTrace());
+        return;
+    };
     self._worker_buffer_charge -= size;
     reservation.releaseBuffer(size) catch unreachable;
+}
+
+test "buffer release rejection stops the session and preserves remaining charges" {
+    const testing = std.testing;
+    var server = ServerBudget.init(testing.io, .{ .max_connections = 1, .max_buffer_bytes = 4 });
+    var admission = try Admission.init(testing.io, testing.allocator, .{
+        .queue_limit = 1,
+        .connection_limit = 1,
+        .unfinished_setup_limit = 1,
+        .buffer_limit_bytes = 4,
+        .initial_buffer_bytes = 4,
+    });
+    defer admission.deinit() catch unreachable;
+    admission._reserved_buffer_bytes = 3;
+    defer admission._reserved_buffer_bytes = 0;
+    try testing.expect(admission.markRunning());
+    var logger = logging.TestLogger.init();
+
+    var session: ClientSession = undefined;
+    session._server_reservation = server.reserveNewSession(4).?;
+    defer session._server_reservation.?.release() catch unreachable;
+    session._admission = &admission;
+    session._worker_buffer_charge = 4;
+    session._lifecycle = .running;
+    session._logger = logger.logger();
+
+    session.releaseBuffer(4);
+
+    try testing.expectEqual(Lifecycle.finished, session._lifecycle);
+    try testing.expectEqual(Admission.Lifecycle.failed, admission.lifecycle());
+    try testing.expectEqual(3, admission.snapshot().reserved_buffer_bytes);
+    try testing.expectEqual(4, session._worker_buffer_charge);
+    try testing.expectEqual(4, session._server_reservation.?.buffer_bytes);
+    try testing.expectEqual(4, server._buffer_bytes_used);
+    const events = logger.recordedEvents();
+    try testing.expectEqual(1, events.len);
+    try testing.expectEqual(error.InvalidBufferRelease, events[0].source.?);
 }
 
 fn readSpace(self: *ClientSession) ![]u8 {

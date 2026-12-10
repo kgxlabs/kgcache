@@ -7,6 +7,7 @@ const ClientRegistry = @import("client_registry.zig");
 const Poller = @import("poller.zig");
 const CapacityCalculator = @import("capacity.zig");
 const Admission = @import("admission.zig");
+const transport = @import("transport.zig");
 const ReadyQueue = @import("ready_queue.zig");
 const ServerBudget = @import("server_budget.zig");
 
@@ -17,7 +18,7 @@ pub const SessionId = ClientSession.SessionId;
 pub const WorkerId = u16;
 // Errors preserve caller ownership. InvalidRegistrationState is not a refusal.
 pub const RegisterError = Admission.EnqueueError;
-pub const DeinitError = error{ WorkerNotJoined, WorkerSessionsNotDrained };
+pub const DeinitError = error{ WorkerNotJoined, WorkerSessionsNotDrained, AdmissionNotDrained };
 pub const LocalEndpointFn = *const fn (std.Io, std.Io.net.Socket.Handle) anyerror!std.Io.net.IpAddress;
 pub const SpawnWorkerFn = *const fn (*ClientWorker) std.Thread.SpawnError!std.Thread;
 
@@ -48,6 +49,7 @@ pub const InitConfig = struct {
     scheduling: Scheduling,
     local_endpoint: LocalEndpointFn,
     spawn_worker: ?SpawnWorkerFn = null,
+    transport: transport.Interface = .{},
 };
 
 const OwnedConnection = union(enum) {
@@ -79,14 +81,17 @@ _started: std.Io.Event = .unset,
 _buffer_size: usize,
 _scheduling: Scheduling,
 _local_endpoint: LocalEndpointFn,
+_transport: transport.Interface,
 _event_buffer: Poller.Interface.EventBuffer = undefined,
 
 pub fn init(config: InitConfig) !ClientWorker {
     try config.scheduling.validate();
+
     const capacity = try CapacityCalculator.init(config.io, config.capacity, std.Io.Clock.awake.now(config.io));
-    var admission = try Admission.init(config.io, config.allocator, config.admission);
-    errdefer admission.deinit();
-    const poller = try Poller.init(config.allocator);
+    var poller = try Poller.init(config.allocator);
+    errdefer poller.deinit();
+
+    const admission = try Admission.init(config.io, config.allocator, config.admission);
 
     return .{
         ._io = config.io,
@@ -102,6 +107,7 @@ pub fn init(config: InitConfig) !ClientWorker {
         ._buffer_size = config.buffer_size,
         ._scheduling = config.scheduling,
         ._local_endpoint = config.local_endpoint,
+        ._transport = config.transport,
         ._spawn_worker = config.spawn_worker orelse spawnWorkerThread,
     };
 }
@@ -113,9 +119,9 @@ pub fn deinit(self: *ClientWorker) DeinitError!void {
 
     if (self._sessions.count() != 0) return error.WorkerSessionsNotDrained;
 
+    try self._admission.deinit();
     self._sessions.deinit();
     self._poller.deinit();
-    self._admission.deinit();
 }
 
 pub fn start(self: *ClientWorker) !void {
@@ -221,10 +227,13 @@ pub fn run(self: *ClientWorker) !void {
         self._capacity.recordSchedulerCheckpoint(resumed_at_ns);
 
         const events = try wait_result;
+        // get already prepared sessions
         self.recordReadyEvents(events, resumed_at_ns);
 
         if (self._admission.lifecycle() != .running) break;
-        self.processPendingWithinBudget();
+        // prepare sessions for next iteration
+        try self.processPendingWithinBudget();
+        // process ready sessions
         try self.processReadyWithinBudget();
     }
 }
@@ -246,7 +255,7 @@ fn timeoutUntil(next_check_ns: ?std.Io.Timestamp, now_ns: std.Io.Timestamp) ?tim
     return @intCast(@min(timeout_ms, std.math.maxInt(time.DurationMs)));
 }
 
-fn processPendingWithinBudget(self: *ClientWorker) void {
+fn processPendingWithinBudget(self: *ClientWorker) !void {
     for (0..self._scheduling.setup_attempts_per_pass) |_| {
         if (self._admission.lifecycle() != .running) break;
 
@@ -257,7 +266,7 @@ fn processPendingWithinBudget(self: *ClientWorker) void {
         const result = self.setupSession(&pending);
         const finished_at_ns = std.Io.Clock.awake.now(self._io);
         const elapsed_ns = started_at_ns.durationTo(finished_at_ns);
-        self._admission.releaseSetupSlot();
+        const release_result = self._admission.releaseSetupSlot();
         self._capacity.recordSetupDuration(elapsed_ns, finished_at_ns);
 
         _ = result catch |err| {
@@ -265,9 +274,13 @@ fn processPendingWithinBudget(self: *ClientWorker) void {
                 self.reportFatalWorkerFailure(close_err, @errorReturnTrace());
                 return;
             };
+
             self._logger.err("connection: session setup failed", err, @errorReturnTrace());
+            try release_result;
             continue;
         };
+
+        try release_result;
     }
 }
 
@@ -285,6 +298,9 @@ fn setupSession(self: *ClientWorker, pending: *?PendingSession) anyerror!*Client
 fn createSession(self: *ClientWorker, entry: PendingSession) anyerror!*ClientSession {
     if (self._sessions.contains(entry.id)) return error.DuplicateConnectionId;
 
+    const capacity = ClientSession.initialBufferCapacity(self._buffer_size);
+    if (entry.worker_buffer_charge != capacity or entry.server_reservation.buffer_bytes != capacity) return error.InvalidBufferReservation;
+
     const local_endpoint = try self._local_endpoint(self._io, entry.stream.socket.handle);
     const session = try self._allocator.create(ClientSession);
     errdefer self._allocator.destroy(session);
@@ -299,6 +315,7 @@ fn createSession(self: *ClientWorker, entry: PendingSession) anyerror!*ClientSes
         .registry = self._registry,
         .buffer_size = self._buffer_size,
         .local_endpoint = local_endpoint,
+        .transport = self._transport,
     });
     errdefer session.deinit();
 
@@ -314,6 +331,7 @@ fn createSession(self: *ClientWorker, entry: PendingSession) anyerror!*ClientSes
     try self._registry.register(session.clientState());
 
     // No fallible work remains. The caller can now consume its pending entry.
+    session._admission = &self._admission;
     session._server_reservation = entry.server_reservation;
     session._worker_buffer_charge = entry.worker_buffer_charge;
     session._lifecycle = .running;
@@ -360,13 +378,15 @@ fn processReadyWithinBudget(self: *ClientWorker) !void {
         };
 
         switch (outcome) {
-            .runnable => |signals| self.scheduleContinuation(ready_session.session, signals),
-            .waiting => |watch_options| self.waitForReadiness(ready_session.session, watch_options) catch |err| {
-                self.closeConnection(.{ .session = ready_session.session }) catch |close_err| {
-                    self.reportFatalWorkerFailure(close_err, @errorReturnTrace());
-                    return;
+            .runnable, .waiting => {
+                // Only a blocked write needs level-triggered write notifications.
+                const options = if (outcome == .waiting) outcome.waiting else ClientSession.WatchOptions{ .read = true, .write = false };
+                self.waitForReadiness(ready_session.session, options) catch |err| {
+                    try self.closeConnection(.{ .session = ready_session.session });
+                    self._logger.err("connection: failed to update socket watch options", err, @errorReturnTrace());
+                    continue;
                 };
-                self._logger.err("connection: failed to update socket watch options", err, @errorReturnTrace());
+                if (outcome == .runnable) self.scheduleContinuation(ready_session.session, outcome.runnable);
             },
             .closed => self.closeConnection(.{ .session = ready_session.session }) catch |err| {
                 self.reportFatalWorkerFailure(err, @errorReturnTrace());
@@ -379,7 +399,9 @@ fn processReadyWithinBudget(self: *ClientWorker) !void {
 fn waitForReadiness(self: *ClientWorker, session: *ClientSession, options: ClientSession.WatchOptions) !void {
     if (!options.read and !options.write) return error.NoReadinessInterest;
 
+    if (std.meta.eql(session._watch, options)) return;
     try self._poller.modify(session.stream(), .{ .read = options.read, .write = options.write });
+    session._watch = options;
 }
 
 fn scheduleContinuation(self: *ClientWorker, session: *ClientSession, signals: ClientSession.ReadySignals) void {
@@ -612,6 +634,43 @@ test "deinit preserves undrained worker sessions" {
     try std.testing.expectEqual(&session, worker._sessions.get(1).?);
 }
 
+test "deinit preserves worker resources until admission is drained" {
+    var worker: ClientWorker = undefined;
+    worker._thread = null;
+    worker._sessions = .init(std.testing.allocator);
+    defer worker._sessions.deinit();
+    worker._poller = try Poller.init(std.testing.allocator);
+    defer worker._poller.deinit();
+    worker._admission = try Admission.init(std.testing.io, std.testing.allocator, .{
+        .queue_limit = 1,
+        .connection_limit = 1,
+        .unfinished_setup_limit = 1,
+        .buffer_limit_bytes = 1,
+        .initial_buffer_bytes = 1,
+    });
+    defer worker._admission.deinit() catch unreachable;
+
+    const pending = worker._admission._pending;
+    inline for (.{ "_len", "_owned", "_initializing", "_reserved_buffer_bytes" }) |field| {
+        @field(worker._admission, field) = 1;
+        defer @field(worker._admission, field) = 0;
+
+        try std.testing.expectError(error.AdmissionNotDrained, worker.deinit());
+        try std.testing.expectEqual(1, @field(worker._admission, field));
+        try std.testing.expectEqual(pending.ptr, worker._admission._pending.ptr);
+        try std.testing.expectEqual(pending.len, worker._admission._pending.len);
+
+        var session: ClientSession = undefined;
+        try worker._sessions.put(1, &session);
+        try std.testing.expectEqual(&session, worker._sessions.get(1).?);
+        try std.testing.expect(worker._sessions.remove(1));
+
+        try worker._poller.wake();
+        var events: Poller.Interface.EventBuffer = undefined;
+        try std.testing.expectEqualSlices(Poller.Interface.Event, &.{.worker_notified}, try worker._poller.wait(&events, 0));
+    }
+}
+
 test "detachSession rejects a session without a reservation before changing ownership" {
     var worker: ClientWorker = undefined;
     worker._sessions = .init(std.testing.allocator);
@@ -703,6 +762,13 @@ const SessionSetupTest = struct {
             self.watch = watch;
         }
 
+        fn modify(ptr: *anyopaque, _: std.Io.net.Stream, watch: Poller.Interface.WatchOptions) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.watch = watch;
+        }
+
+        fn wake(_: *anyopaque) !void {}
+
         fn remove(ptr: *anyopaque, _: std.Io.net.Stream) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.removed += 1;
@@ -732,6 +798,7 @@ const SessionSetupTest = struct {
         worker._store = &data_store;
         worker._registry = &registry;
         worker._buffer_size = 16;
+        worker._transport = .{};
         worker._local_endpoint = TestNetwork.localEndpoint;
         worker._sessions = .init(allocator);
         defer worker._sessions.deinit();
@@ -801,3 +868,100 @@ const SessionSetupTest = struct {
         try reservation.release();
     }
 };
+
+test "worker serves another session during backpressure and returns charges on stop" {
+    const testing = std.testing;
+    const TestNetwork = @import("test_network.zig");
+    const process_tests = @import("session_process_tests.zig");
+    const capacity_tests = @import("capacity_tests.zig");
+    const dbsize = "*1\r\n$6\r\nDBSIZE\r\n";
+    var script: process_tests.Script = .{
+        .reads = &.{ "*1\r\n$4\r\nPING\r\n" ++ dbsize, dbsize, "" },
+        .writes = &.{ 2, error.WouldBlock, 4, 5, error.WouldBlock },
+    };
+    var network = TestNetwork.init(testing.io, 0);
+    network.registration_time = .zero;
+    const io = network.io();
+    var registry = ClientRegistry.init(io, testing.allocator);
+    defer registry.deinit();
+    var mock = store.MockStore.init();
+    var data_store = mock.store();
+    var budget = ServerBudget.init(io, .{ .max_connections = 2, .max_buffer_bytes = 256 });
+    var worker = try ClientWorker.init(.{
+        .io = io,
+        .allocator = testing.allocator,
+        .logger = logging.NoopLogger.logger(),
+        .store = &data_store,
+        .registry = &registry,
+        .buffer_size = 64,
+        .worker_id = 0,
+        .local_endpoint = TestNetwork.localEndpoint,
+        .capacity = capacity_tests.fixture()._config,
+        .transport = script.interface(),
+        .admission = .{ .connection_limit = 2, .queue_limit = 2, .unfinished_setup_limit = 2, .buffer_limit_bytes = 256, .initial_buffer_bytes = 64 },
+        .scheduling = .{ .setup_attempts_per_pass = 2, .process_calls_per_pass = 1, .session_processing_budget = .{
+            .max_commands = 4,
+            .max_read_bytes = 256,
+            .max_write_bytes = 5,
+            .max_duration_ns = .fromMilliseconds(10),
+        } },
+    });
+    defer worker.deinit() catch unreachable;
+    const native_poller = worker._poller;
+    defer worker._poller = native_poller;
+    const Backend = SessionSetupTest.Backend;
+    var backend: Backend = .{};
+    var vtable = native_poller.vtable.*;
+    vtable.add = Backend.add;
+    vtable.modify = Backend.modify;
+    vtable.remove = Backend.remove;
+    vtable.wake = Backend.wake;
+    worker._poller.ptr = &backend;
+    worker._poller.vtable = &vtable;
+    defer worker.finishRun();
+
+    try testing.expect(worker._admission.markRunning());
+    for (1..3) |id_| {
+        var pending: ?PendingSession = .{
+            .id = id_,
+            .stream = TestNetwork.stream(id_),
+            .server_reservation = budget.reserveNewSession(64).?,
+            .worker_buffer_charge = 0,
+            .enqueued_at_ns = .zero,
+        };
+        try worker.register(&pending);
+    }
+    try worker.processPendingWithinBudget();
+    worker.recordReadyEvents(&.{
+        .{ .socket_ready = .{ .token = 1, .readable = true } },
+        .{ .socket_ready = .{ .token = 2, .readable = true } },
+    }, .zero);
+    try worker.processReadyWithinBudget();
+    const Watch = Poller.Interface.WatchOptions;
+    try testing.expectEqual(Watch{ .read = false, .write = true }, backend.watch.?);
+    try testing.expectEqual(135, worker._admission.snapshot().reserved_buffer_bytes);
+    try testing.expectEqual(0, mock.dbsize_calls);
+
+    try worker.processReadyWithinBudget();
+    try testing.expect(worker._ready.isEmpty());
+    try testing.expectEqual(1, mock.dbsize_calls);
+    try testing.expectEqual(1, budget._connections_used);
+    try testing.expectEqual(71, budget._buffer_bytes_used);
+
+    worker.recordReadyEvents(&.{.{ .socket_ready = .{ .token = 1, .writable = true } }}, .zero);
+    try worker.processReadyWithinBudget();
+    try testing.expect(!worker._ready.isEmpty());
+    try testing.expectEqual(Watch{ .read = true, .write = false }, backend.watch.?);
+    try worker.processReadyWithinBudget();
+    try testing.expect(worker._ready.isEmpty());
+    try testing.expectEqual(Watch{ .read = false, .write = true }, backend.watch.?);
+    try testing.expectEqual(2, mock.dbsize_calls);
+
+    worker.finishRun();
+    try testing.expectEqual(0, budget._connections_used);
+    try testing.expectEqual(0, budget._buffer_bytes_used);
+    try testing.expectEqual(0, worker._admission.snapshot().reserved_buffer_bytes);
+    try testing.expectEqual(0, registry._clients.count());
+    try testing.expectEqual(2, backend.removed);
+    try testing.expectEqual(2, network.close_calls.load(.acquire));
+}

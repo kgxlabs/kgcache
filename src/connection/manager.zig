@@ -33,8 +33,9 @@ pub const CapacitySettings = struct {
     }
 
     fn validateRelationships(self: CapacitySettings, connection_buffer_size: usize) error{InvalidCapacitySettings}!void {
-        _ = .{ self, connection_buffer_size };
-        @panic("ConnectionManager.CapacitySettings.validateRelationships is not implemented");
+        const session = @import("session.zig");
+        if (self.worker_limits.initial_buffer_bytes != session.initialBufferCapacity(connection_buffer_size) or
+            self.worker_limits.initial_buffer_bytes > self.server_limits.max_buffer_bytes) return error.InvalidCapacitySettings;
     }
 };
 

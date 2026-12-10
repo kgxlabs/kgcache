@@ -156,6 +156,7 @@ pub fn takeForSetup(self: *Admission) ?PendingSession {
     defer tx.end();
 
     if (self._lifecycle != .running) return null;
+
     const entry = self.popPending(&tx) orelse return null;
     self._initializing += 1;
     return entry;
