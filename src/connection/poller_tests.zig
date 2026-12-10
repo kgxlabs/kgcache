@@ -289,3 +289,21 @@ fn allocationCase(allocator: std.mem.Allocator) !void {
     try poller.add(pair.stream(), 1, .{ .read = true, .write = false });
     try poller.remove(pair.stream());
 }
+
+test "full peer hangup wakes a session waiting only for writes" {
+    var poller = try Poller.init(testing.allocator);
+    defer poller.deinit();
+    const pair = try SocketPair.init();
+    defer _ = std.c.close(pair.server);
+    var peer_open = true;
+    defer if (peer_open) {
+        _ = std.c.close(pair.peer);
+    };
+    try poller.add(pair.stream(), 1, .{ .read = false, .write = true });
+    defer poller.remove(pair.stream()) catch {};
+    _ = std.c.close(pair.peer);
+    peer_open = false;
+    var events: Poller.Interface.EventBuffer = undefined;
+    const ready = try readyFor(try poller.wait(&events, 1000), 1);
+    try testing.expect(ready.has_error);
+}

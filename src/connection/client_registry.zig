@@ -47,11 +47,29 @@ pub fn unregister(
 }
 
 pub fn snapshotLive(
-    _: *ClientRegistry,
-    _: std.Io,
-    _: std.mem.Allocator,
+    self: *ClientRegistry,
+    io: std.Io,
+    allocator: std.mem.Allocator,
 ) SnapshotError!ClientState.LiveSnapshots {
-    @panic("ClientRegistry.snapshotLive is not implemented");
+    var tx = self._lock.beginUncancelable();
+    defer tx.end();
+
+    const items = try allocator.alloc(ClientState.Snapshot, self._clients.count());
+    errdefer allocator.free(items);
+
+    var copied: usize = 0;
+    errdefer for (items[0..copied]) |*item| item.deinit();
+
+    var clients = self._clients.valueIterator();
+    while (clients.next()) |client| {
+        items[copied] = client.*.snapshotCurrent(io, allocator) catch |err| switch (err) {
+            error.MissingConnectionContext => unreachable, // register requires a live client
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        copied += 1;
+    }
+
+    return .{ .items = items, .allocator = allocator };
 }
 
 // Call after all users have stopped. Client allocations belong to sessions.

@@ -2,14 +2,15 @@ const std = @import("std");
 const protocol = @import("../protocol.zig");
 const ClientRegistry = @import("client_registry.zig");
 const ConnectionReport = @import("report.zig");
+const ConnectionContext = @import("context.zig");
+const LegacyClientState = @import("legacy_client_state.zig");
 
 const ClientState = @This();
 
 pub const ConnectionError = error{MissingConnectionContext};
 pub const Error = std.mem.Allocator.Error || ConnectionError;
 
-_db_index: u32 = 0,
-_resp: protocol.Resp = protocol.Resp2.resp(),
+_commands: LegacyClientState = .{},
 _live_connection: ?LiveConnection = null,
 
 const LiveConnection = struct {
@@ -56,70 +57,121 @@ pub fn deinit(self: *ClientState) void {
     self.* = undefined;
 }
 
-pub fn dbIndex(_: *const ClientState) u32 {
-    @panic("ClientState.dbIndex is not implemented");
+pub fn dbIndex(self: *const ClientState) u32 {
+    return self._commands.db_index;
 }
 
-pub fn resp(_: *const ClientState) protocol.Resp {
-    @panic("ClientState.resp is not implemented");
+pub fn resp(self: *const ClientState) protocol.Resp {
+    return self._commands.resp;
 }
 
-pub fn selectDb(_: *ClientState, _: u32) void {
-    @panic("ClientState.selectDb is not implemented");
+pub fn selectDb(self: *ClientState, index: u32) void {
+    self._commands.db_index = index;
+    self.recordSelection();
 }
 
-pub fn selectResp(_: *ClientState, _: protocol.Resp) void {
-    @panic("ClientState.selectResp is not implemented");
+pub fn selectResp(self: *ClientState, selected: protocol.Resp) void {
+    self._commands.resp = selected;
+    self.recordSelection();
+}
+
+pub fn recordSelection(self: *ClientState) void {
+    if (self._live_connection) |*live| live.report.recordDbAndProto(self.dbIndex(), self.resp().version());
 }
 
 pub fn connectionId(self: *const ClientState) ConnectionError!u64 {
-    const live = self._live_connection orelse return error.MissingConnectionContext;
-    return live.metadata.id;
+    if (self._live_connection) |*live| return live.metadata.id;
+    return error.MissingConnectionContext;
 }
 
-pub fn snapshotCurrent(_: *ClientState, _: std.Io, _: std.mem.Allocator) Error!Snapshot {
-    @panic("ClientState.snapshotCurrent is not implemented");
+pub const Snapshot = ConnectionContext.Snapshot;
+pub const LiveSnapshots = ConnectionContext.LiveSnapshots;
+
+pub fn snapshotCurrent(self: *ClientState, io: std.Io, allocator: std.mem.Allocator) Error!Snapshot {
+    const live = if (self._live_connection) |*live| live else return error.MissingConnectionContext;
+    return snapshot(live, io, allocator);
 }
 
-pub fn snapshotLive(_: *const ClientState, _: std.Io, _: std.mem.Allocator) Error!LiveSnapshots {
-    @panic("ClientState.snapshotLive is not implemented");
+pub fn snapshotLive(self: *const ClientState, io: std.Io, allocator: std.mem.Allocator) Error!LiveSnapshots {
+    const live = if (self._live_connection) |*live| live else return error.MissingConnectionContext;
+    return live.registry.snapshotLive(io, allocator);
 }
 
-pub fn setLibraryInfo(_: *ClientState, _: ConnectionReport.LibraryAttribute, _: []const u8) Error!void {
-    @panic("ClientState.setLibraryInfo is not implemented");
+pub fn setLibraryInfo(self: *ClientState, attribute: ConnectionReport.LibraryAttribute, value: []const u8) Error!void {
+    const live = if (self._live_connection) |*live| live else return error.MissingConnectionContext;
+    try live.report.setLibraryInfo(attribute, value);
 }
 
-pub fn recordRead(_: *ClientState, _: std.Io, _: u64) void {
-    @panic("ClientState.recordRead is not implemented");
+pub fn recordRead(self: *ClientState, io: std.Io, count: u64) void {
+    if (count == 0) return;
+    if (self._live_connection) |*live| live.report.recordRead(count, std.Io.Clock.awake.now(io));
 }
 
-pub fn recordWrite(_: *ClientState, _: std.Io, _: u64) void {
-    @panic("ClientState.recordWrite is not implemented");
+pub fn recordWrite(self: *ClientState, io: std.Io, count: u64) void {
+    if (count == 0) return;
+    if (self._live_connection) |*live| live.report.recordWrite(count, std.Io.Clock.awake.now(io));
 }
 
-pub fn recordDispatch(_: *ClientState, _: []const u8) void {
-    @panic("ClientState.recordDispatch is not implemented");
+pub fn recordDispatch(self: *ClientState, name: []const u8) void {
+    if (self._live_connection) |*live| live.report.recordDispatch(name);
 }
 
-pub const Snapshot = struct {
-    id: u64,
-    peer_endpoint: std.Io.net.IpAddress,
-    local_endpoint: std.Io.net.IpAddress,
-    descriptor: std.Io.net.Socket.Handle,
-    registered_at: std.Io.Timestamp,
-    sampled_at: std.Io.Timestamp,
-    report: ConnectionReport.Snapshot,
+// Existing command handlers borrow this context only during execute.
+pub fn commandContext(self: *ClientState) ConnectionContext {
+    const live = &self._live_connection.?;
+    return ConnectionContext.init(live.metadata.id, live, &context_vtable);
+}
 
-    pub fn deinit(_: *Snapshot) void {
-        @panic("ClientState.Snapshot.deinit is not implemented");
-    }
+fn connection(ptr: *anyopaque) *LiveConnection {
+    return @ptrCast(@alignCast(ptr));
+}
+
+fn snapshot(ptr: *anyopaque, io: std.Io, allocator: std.mem.Allocator) ConnectionContext.Error!Snapshot {
+    const live = connection(ptr);
+    const metadata = live.metadata;
+    return .{
+        .id = metadata.id,
+        .descriptor = metadata.descriptor,
+        .peer_endpoint = metadata.peer_endpoint,
+        .local_endpoint = metadata.local_endpoint,
+        .registered_at = metadata.registered_at,
+        .sampled_at = std.Io.Clock.awake.now(io),
+        .report = try live.report.snapshot(allocator),
+    };
+}
+
+const context_vtable: ConnectionContext.VTable = .{
+    .snapshot_current = snapshot,
+    .snapshot_live = LiveContext.list,
+    .set_library_info = LiveContext.setLibrary,
+    .record_read = LiveContext.read,
+    .record_write = LiveContext.write,
+    .record_dispatch = LiveContext.dispatch,
+    .record_db_and_proto = LiveContext.selection,
 };
 
-pub const LiveSnapshots = struct {
-    items: []Snapshot,
-    allocator: std.mem.Allocator,
+const LiveContext = struct {
+    fn list(ptr: *anyopaque, io: std.Io, allocator: std.mem.Allocator) ConnectionContext.Error!LiveSnapshots {
+        return connection(ptr).registry.snapshotLive(io, allocator);
+    }
 
-    pub fn deinit(_: *LiveSnapshots) void {
-        @panic("ClientState.LiveSnapshots.deinit is not implemented");
+    fn setLibrary(ptr: *anyopaque, attribute: ConnectionReport.LibraryAttribute, value: []const u8) ConnectionContext.Error!void {
+        try connection(ptr).report.setLibraryInfo(attribute, value);
+    }
+
+    fn read(ptr: *anyopaque, count: u64, at: std.Io.Timestamp) void {
+        connection(ptr).report.recordRead(count, at);
+    }
+
+    fn write(ptr: *anyopaque, count: u64, at: std.Io.Timestamp) void {
+        connection(ptr).report.recordWrite(count, at);
+    }
+
+    fn dispatch(ptr: *anyopaque, name: []const u8) void {
+        connection(ptr).report.recordDispatch(name);
+    }
+
+    fn selection(ptr: *anyopaque, index: u32, version: protocol.Resp.Version) void {
+        connection(ptr).report.recordDbAndProto(index, version);
     }
 };

@@ -135,13 +135,16 @@ fn wait(ptr: *anyopaque, buffer: *Poller.EventBuffer, timeout_ms: ?time.Duration
             notified = true;
             buffer[written] = .worker_notified;
         } else {
-            buffer[written] = .{ .socket_ready = .{
-                .token = token,
-                .readable = event.events & linux.EPOLL.IN != 0,
-                .writable = event.events & linux.EPOLL.OUT != 0,
-                .read_closed = event.events & (linux.EPOLL.RDHUP | linux.EPOLL.HUP) != 0,
-                .has_error = event.events & linux.EPOLL.ERR != 0,
-            } };
+            buffer[written] = .{
+                .socket_ready = .{
+                    .token = token,
+                    .readable = event.events & linux.EPOLL.IN != 0,
+                    .writable = event.events & linux.EPOLL.OUT != 0,
+                    .read_closed = event.events & (linux.EPOLL.RDHUP | linux.EPOLL.HUP) != 0,
+                    // A full hangup also wakes a blocked writer. RDHUP only wakes reads.
+                    .has_error = event.events & (linux.EPOLL.ERR | linux.EPOLL.HUP) != 0,
+                },
+            };
         }
 
         written += 1;
