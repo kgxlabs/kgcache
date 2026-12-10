@@ -1,11 +1,12 @@
-const Reply = @import("../protocol/reply.zig").Reply;
+const reply = @import("../protocol/reply.zig");
+const Reply = reply.Reply;
 const store = @import("../store.zig");
 const std = @import("std");
 const object = @import("../object.zig");
 
 const connection = @import("../connection.zig");
 
-pub const ClientState = connection.LegacyClientState;
+pub const ClientState = connection.ClientState;
 
 const Commander = @This();
 

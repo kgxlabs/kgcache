@@ -4,7 +4,7 @@ const TestNetwork = @import("test_network.zig");
 const protocol = @import("../protocol.zig");
 const testing = std.testing;
 
-test "session state exposes current snapshots through a borrowed report provider" {
+test "connection context exposes current snapshots through a borrowed report provider" {
     const Provider = struct {
         report: connection.ConnectionReport,
         calls: usize = 0,
@@ -78,10 +78,9 @@ test "session state exposes current snapshots through a borrowed report provider
     };
     context.recordDbAndProto(7, .resp3);
     context.recordDispatch("client|info");
-    const state = connection.LegacyClientState.initWithConnection(&context);
     var request_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer request_arena.deinit();
-    var snapshot = try state.connection_context.?.snapshotCurrent(io, request_arena.allocator());
+    var snapshot = try context.snapshotCurrent(io, request_arena.allocator());
     defer snapshot.deinit();
 
     try testing.expectEqual(context.id, snapshot.id);
@@ -91,13 +90,11 @@ test "session state exposes current snapshots through a borrowed report provider
     try testing.expectEqual(7, snapshot.report.values.db_index);
     try testing.expectEqual(@import("../protocol.zig").Resp.Version.resp3, snapshot.report.values.resp);
     try testing.expectEqualStrings("client|info", snapshot.report.values.last_command);
-    try testing.expectEqual(0, state.db_index);
-    try testing.expectEqual(@import("../protocol.zig").Resp.Version.resp2, state.resp.version());
     var tx = provider.report._lock.tryBegin() orelse return error.ReportLockStillHeld;
     tx.end();
 
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, state.connection_context.?.snapshotCurrent(io, failing.allocator()));
+    try testing.expectError(error.OutOfMemory, context.snapshotCurrent(io, failing.allocator()));
     try testing.expectEqual(2, provider.calls);
     try testing.expectEqual(2, network.awake_samples.load(.acquire));
     tx = provider.report._lock.tryBegin() orelse return error.ReportLockStillHeld;

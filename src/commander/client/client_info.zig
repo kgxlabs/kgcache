@@ -17,7 +17,7 @@ const vtable: Commander.VTable = .{ .execute = execute, .deinit = deinit };
 
 fn execute(ptr: *anyopaque, io: std.Io, _: *store.Store, state: *Commander.ClientState) anyerror!Commander.Result {
     const self: *ClientInfo = @ptrCast(@alignCast(ptr));
-    const context = state.connection_context orelse return error.MissingConnectionContext;
+    _ = try state.connectionId();
 
     const arena = try self.allocator.create(std.heap.ArenaAllocator);
     arena.* = std.heap.ArenaAllocator.init(self.allocator);
@@ -26,14 +26,14 @@ fn execute(ptr: *anyopaque, io: std.Io, _: *store.Store, state: *Commander.Clien
         self.allocator.destroy(arena);
     }
 
-    var snapshot = try context.snapshotCurrent(io, arena.allocator());
+    var snapshot = try state.snapshotCurrent(io, arena.allocator());
     defer snapshot.deinit();
 
     const text = try formatReport(arena.allocator(), snapshot);
     return Commander.Result.inArena(.{ .verbatim = text }, arena);
 }
 
-pub fn formatReport(allocator: std.mem.Allocator, snapshot: connection.ConnectionContext.Snapshot) std.mem.Allocator.Error![]u8 {
+pub fn formatReport(allocator: std.mem.Allocator, snapshot: connection.ClientState.Snapshot) std.mem.Allocator.Error![]u8 {
     const values = snapshot.report.values;
     return std.fmt.allocPrint(
         allocator,

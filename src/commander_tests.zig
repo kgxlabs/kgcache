@@ -8,40 +8,41 @@ const store = @import("store.zig");
 const MockStore = @import("store/mock_store.zig");
 const init = commander.init;
 
-test "command handlers borrow their client's connection identity" {
+test "command handlers receive their client's state and connection identity" {
     const testing = std.testing;
-    const ConnectionContext = @import("connection.zig").ConnectionContext;
     const IdentityCommand = struct {
-        expected_context: *const ConnectionContext,
+        expected_state: *Commander.ClientState,
 
         fn execute(ptr: *anyopaque, _: std.Io, _: *store.Store, state: *Commander.ClientState) anyerror!Commander.Result {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const context = state.connection_context orelse return error.TestUnexpectedResult;
-            try testing.expect(context == self.expected_context);
-            return Commander.Result.borrowed(.{ .integer = @intCast(context.id) });
+            try testing.expect(state == self.expected_state);
+            return Commander.Result.borrowed(.{ .integer = @intCast(try state.connectionId()) });
         }
 
         fn deinit(_: *anyopaque) void {}
 
         const vtable: Commander.VTable = .{ .execute = execute, .deinit = deinit };
     };
-    const TestNetwork = @import("connection/test_network.zig");
-    const contexts = [_]ConnectionContext{ TestNetwork.identityContext(1), TestNetwork.identityContext(2) };
+    const TestClient = @import("connection/test_client.zig");
+    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    defer registry.deinit();
     var mock = MockStore.init();
     var data_store = mock.store();
 
-    for (&contexts) |*context| {
-        var implementation: IdentityCommand = .{ .expected_context = context };
+    for ([_]u64{ 1, 2 }) |id| {
+        var state = TestClient.init(&registry, id);
+        defer state.deinit();
+        var implementation: IdentityCommand = .{ .expected_state = &state };
         const command: Commander = .{ .ptr = &implementation, .vtable = &IdentityCommand.vtable };
         defer command.deinit();
-        var state = Commander.ClientState.initWithConnection(context);
         var result = try command.execute(testing.io, &data_store, &state);
         defer result.deinit();
-        try testing.expectEqual(@as(i64, @intCast(context.id)), result.value.integer);
-        try testing.expectEqual(@as(u32, 0), state.db_index);
-        try testing.expectEqual(protocol.Resp.Version.resp2, state.resp.version());
+        try testing.expectEqual(@as(i64, @intCast(id)), result.value.integer);
+        try testing.expectEqual(@as(u32, 0), state.dbIndex());
+        try testing.expectEqual(protocol.Resp.Version.resp2, state.resp().version());
     }
-    try testing.expectEqual(null, Commander.ClientState.init().connection_context);
+    const detached = Commander.ClientState.init(.detached);
+    try testing.expectError(error.MissingConnectionContext, detached.connectionId());
 }
 
 test "reject unknown command" {
@@ -92,7 +93,8 @@ fn expectBoundNameLifetime(root: *const Definition, selected: *const Definition)
 
 fn executeWithMockStore(keyword: []const u8, arguments: []const []const u8, mock_store: *MockStore) anyerror!Commander.Result {
     var data_store = mock_store.store();
-    var client_state: Commander.ClientState = .{};
+    var client_state = Commander.ClientState.init(.detached);
+    defer client_state.deinit();
     return executeWithStore(keyword, arguments, &data_store, &client_state);
 }
 
@@ -121,7 +123,8 @@ fn replyLifetime(allocator: std.mem.Allocator) !void {
     var memory_store = store.MemoryStore.init(allocator, &.{backend.storage()}, kgc.snapshot(), null);
     var data_store = memory_store.store();
     defer data_store.deinit();
-    var state = Commander.ClientState.init();
+    var state = Commander.ClientState.init(.detached);
+    defer state.deinit();
 
     var initial = try executeWithAllocator(allocator, "SET", &.{ "key", "\x00\r\n" }, &data_store, &state);
     defer initial.deinit();
@@ -336,7 +339,8 @@ test "invalid SET options preserve existing values and expiration and do not cre
     var memory_store = store.MemoryStore.init(testing.allocator, &.{storage}, kgc.snapshot(), null);
     var data_store = memory_store.store();
     defer data_store.deinit();
-    var client_state: Commander.ClientState = .{};
+    var client_state = Commander.ClientState.init(.detached);
+    defer client_state.deinit();
 
     const original_expiry = time.nowMs(testing.io) + 60_000;
     const expiry_argument = try std.fmt.allocPrint(testing.allocator, "{d}", .{original_expiry});
@@ -718,7 +722,8 @@ fn commandReplyLifetime(allocator: std.mem.Allocator, arguments: []const []const
     const testing = std.testing;
     var mock = MockStore.init();
     var data_store = mock.store();
-    var state = Commander.ClientState.init();
+    var state = Commander.ClientState.init(.detached);
+    defer state.deinit();
     var result = result: {
         const command = try init(allocator, .{ .name = "COMMAND", .arguments = arguments });
         defer command.deinit();
@@ -879,7 +884,8 @@ test "COMMAND key lookup does not allocate target handlers or run their factorie
     const testing = std.testing;
     var mock = MockStore.init();
     var data_store = mock.store();
-    var state = Commander.ClientState.init();
+    var state = Commander.ClientState.init(.detached);
+    defer state.deinit();
     const targets = [_][]const []const u8{ &.{ "CLIENT", "INFO" }, &.{ "COMMAND", "COUNT" }, &.{ "COMMAND", "LIST", "bad" } };
     for ([_][]const u8{ "GETKEYS", "GETKEYSANDFLAGS" }) |helper| {
         for (targets) |target| {

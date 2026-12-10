@@ -28,7 +28,7 @@ fn execute(ptr: *anyopaque, _: std.Io, data_store: *store.Store, client_state: *
         return error.DbIndexOutOfRange;
     }
 
-    client_state.db_index = index;
+    client_state.selectDb(index);
     return Commander.Result.borrowed(.{ .simple_string = "OK" });
 }
 
@@ -49,7 +49,8 @@ test "execute selects a valid database" {
     var mock_store = MockStore.init();
     mock_store.num_databases_result = @intCast(Config.default().num_databases);
     var data_store = mock_store.store();
-    var client_state: Commander.ClientState = .{};
+    var client_state = Commander.ClientState.init(.detached);
+    defer client_state.deinit();
 
     var result = try command.execute(testing.io, &data_store, &client_state);
     defer result.deinit();
@@ -57,7 +58,7 @@ test "execute selects a valid database" {
         .simple_string => |actual| try testing.expectEqualStrings("OK", actual),
         else => return error.TestUnexpectedResult,
     }
-    try testing.expectEqual(1, client_state.db_index);
+    try testing.expectEqual(1, client_state.dbIndex());
 }
 
 test "rejects an out-of-range database index" {
@@ -72,8 +73,9 @@ test "rejects an out-of-range database index" {
     var mock_store = MockStore.init();
     mock_store.num_databases_result = @intCast(Config.default().num_databases);
     var data_store = mock_store.store();
-    var client_state: Commander.ClientState = .{};
+    var client_state = Commander.ClientState.init(.detached);
+    defer client_state.deinit();
 
     try testing.expectError(error.DbIndexOutOfRange, command.execute(testing.io, &data_store, &client_state));
-    try testing.expectEqual(0, client_state.db_index);
+    try testing.expectEqual(0, client_state.dbIndex());
 }

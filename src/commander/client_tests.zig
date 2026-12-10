@@ -5,102 +5,57 @@ const protocol = @import("../protocol.zig");
 const MockStore = @import("../store/mock_store.zig");
 const testing = std.testing;
 
-const Provider = struct {
-    report: connection.ConnectionReport,
-    peer_endpoint: std.Io.net.IpAddress = .{ .ip4 = .loopback(40000) },
-    local_endpoint: std.Io.net.IpAddress = .{ .ip4 = .loopback(6379) },
-    registered_at: std.Io.Timestamp = .fromNanoseconds(10_500_000_000),
-    sampled_at: std.Io.Timestamp = .fromNanoseconds(130_999_999_999),
-    command: [3]u8 = "get".*,
-    library_name: [9]u8 = "my-client".*,
-    library_version: [5]u8 = "1.2.3".*,
-    calls: usize = 0,
-    label_calls: usize = 0,
-    live_ids: []const u64 = &.{},
+const TestClient = @import("../connection/test_client.zig");
+const TestNetwork = @import("../connection/test_network.zig");
+const store = @import("../store.zig");
 
-    fn init() Provider {
-        return .{ .report = connection.ConnectionReport.init(testing.io, testing.allocator, .fromNanoseconds(10_500_000_000)) };
-    }
+const Fixture = struct {
+    registry: TestClient.Registry,
+    network: TestNetwork,
+    clients: [3]connection.ClientState = undefined,
+    count: usize = 0,
 
-    fn context(self: *Provider) connection.ConnectionContext {
-        self.report._values = .{
-            .last_activity = .fromNanoseconds(127_800_000_000),
-            .db_index = 7,
-            .resp = .resp3,
-            .last_command = &self.command,
-            .lib_name = &self.library_name,
-            .lib_ver = &self.library_version,
-            .total_net_in = 500,
-            .total_net_out = 400,
-            .total_cmds = 8,
-        };
-        return .{ .id = 42, .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable: connection.ConnectionContext.VTable = .{
-        .snapshot_current = snapshotCurrent,
-        .snapshot_live = snapshotLive,
-        .record_read = recordRead,
-        .record_write = recordWrite,
-        .record_dispatch = recordDispatch,
-        .record_db_and_proto = recordDbAndProto,
-        .set_library_info = setLibraryInfo,
-    };
-
-    fn recordRead(ptr: *anyopaque, count: u64, at: std.Io.Timestamp) void {
-        const self: *Provider = @ptrCast(@alignCast(ptr));
-        self.report.recordRead(count, at);
-    }
-
-    fn recordWrite(ptr: *anyopaque, count: u64, at: std.Io.Timestamp) void {
-        const self: *Provider = @ptrCast(@alignCast(ptr));
-        self.report.recordWrite(count, at);
-    }
-
-    fn recordDispatch(ptr: *anyopaque, name: []const u8) void {
-        const self: *Provider = @ptrCast(@alignCast(ptr));
-        self.report.recordDispatch(name);
-    }
-
-    fn recordDbAndProto(ptr: *anyopaque, db_index: u32, resp: protocol.Resp.Version) void {
-        const self: *Provider = @ptrCast(@alignCast(ptr));
-        self.report.recordDbAndProto(db_index, resp);
-    }
-
-    fn setLibraryInfo(ptr: *anyopaque, attribute: connection.ConnectionReport.LibraryAttribute, value: []const u8) connection.ConnectionContext.Error!void {
-        const self: *Provider = @ptrCast(@alignCast(ptr));
-        self.label_calls += 1;
-        return self.report.setLibraryInfo(attribute, value);
-    }
-
-    fn snapshotCurrent(ptr: *anyopaque, _: std.Io, allocator: std.mem.Allocator) connection.ConnectionContext.Error!connection.ConnectionContext.Snapshot {
-        const self: *Provider = @ptrCast(@alignCast(ptr));
-        self.calls += 1;
+    fn init() Fixture {
+        var network = TestNetwork.init(testing.io, 0);
+        network.registration_time = .fromNanoseconds(130_999_999_999);
         return .{
-            .id = 42,
-            .peer_endpoint = self.peer_endpoint,
-            .local_endpoint = self.local_endpoint,
-            .descriptor = 7,
-            .registered_at = self.registered_at,
-            .sampled_at = self.sampled_at,
-            .report = try self.report.snapshot(allocator),
+            .registry = TestClient.Registry.init(testing.io, testing.allocator),
+            .network = network,
         };
     }
 
-    fn snapshotLive(ptr: *anyopaque, io: std.Io, allocator: std.mem.Allocator) connection.ConnectionContext.Error!connection.ConnectionContext.LiveSnapshots {
-        const self: *Provider = @ptrCast(@alignCast(ptr));
-        const items = try allocator.alloc(connection.ConnectionContext.Snapshot, self.live_ids.len);
-        var count: usize = 0;
-        errdefer {
-            for (items[0..count]) |*snapshot| snapshot.deinit();
-            allocator.free(items);
+    fn deinit(self: *Fixture) void {
+        for (self.clients[0..self.count]) |*client| {
+            self.registry.unregister(client.connectionId() catch unreachable);
+            client.deinit();
         }
-        for (self.live_ids, 0..) |id, index| {
-            items[index] = try snapshotCurrent(ptr, io, allocator);
-            items[index].id = id;
-            count += 1;
+        self.registry.deinit();
+    }
+
+    fn state(self: *Fixture, id: u64) !connection.ClientState {
+        var client = TestClient.init(&self.registry, id);
+        errdefer client.deinit();
+        client.selectDb(7);
+        client.selectResp(protocol.Resp3.resp());
+        client.recordDispatch("get");
+        try client.setLibraryInfo(.lib_name, "my-client");
+        try client.setLibraryInfo(.lib_ver, "1.2.3");
+        const values = &client._live_connection.?.report._values;
+        values.last_activity = .fromNanoseconds(127_800_000_000);
+        values.total_net_in = 500;
+        values.total_net_out = 400;
+        values.total_cmds = 8;
+        return client;
+    }
+
+    fn register(self: *Fixture, ids: []const u64) !void {
+        for (ids) |id| {
+            const client = &self.clients[self.count];
+            client.* = try self.state(id);
+            errdefer client.deinit();
+            try self.registry.register(client);
+            self.count += 1;
         }
-        return .{ .items = items, .allocator = allocator };
     }
 };
 
@@ -166,29 +121,31 @@ test "CLIENT binds separate child factories and vtables with one handler allocat
 
 test "CLIENT INFO owns its snapshot text through output in both protocols" {
     for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |selected| {
-        var provider = Provider.init();
-        const context = provider.context();
-        var state = connection.LegacyClientState.initWithConnection(&context);
-        state.db_index = 2;
-        state.resp = selected;
-        var unused_store: @import("../store.zig").Store = undefined;
+        var fixture = Fixture.init();
+        defer fixture.deinit();
+        var state = try fixture.state(42);
+        defer state.deinit();
+        state.selectDb(7);
+        state.selectResp(selected);
+        const expected_row_for_protocol = try std.mem.replaceOwned(u8, testing.allocator, expected_row, "resp=3", if (selected.version() == .resp2) "resp=2" else "resp=3");
+        defer testing.allocator.free(expected_row_for_protocol);
+        var unused_store: store.Store = undefined;
         const command = try commander.init(testing.allocator, .{ .name = "cLiEnT", .arguments = &.{"iNfO"} });
-        var result = command.execute(testing.io, &unused_store, &state) catch |err| {
+        var result = command.execute(fixture.network.io(), &unused_store, &state) catch |err| {
             command.deinit();
             return err;
         };
         command.deinit();
         defer result.deinit();
 
-        @memset(&provider.command, 'x');
-        @memset(&provider.library_name, 'x');
-        @memset(&provider.library_version, 'x');
-        try testing.expectEqual(1, provider.calls);
+        state.recordDispatch("changed");
+        try state.setLibraryInfo(.lib_name, "changed");
+        try state.setLibraryInfo(.lib_ver, "changed");
         try testing.expect(result.owned_arena != null);
         try testing.expect(result.value == .verbatim);
-        try testing.expectEqualStrings(expected_row, result.value.verbatim);
-        try testing.expectEqual(2, state.db_index);
-        try testing.expectEqual(selected, state.resp);
+        try testing.expectEqualStrings(expected_row_for_protocol, result.value.verbatim);
+        try testing.expectEqual(7, state.dbIndex());
+        try testing.expectEqual(selected, state.resp());
 
         var small_buffer: [1]u8 = undefined;
         var failing_writer = std.Io.Writer.fixed(&small_buffer);
@@ -199,27 +156,27 @@ test "CLIENT INFO owns its snapshot text through output in both protocols" {
         try writer.flush();
         var expected_buffer: [1024]u8 = undefined;
         const expected = if (selected.version() == .resp2)
-            try std.fmt.bufPrint(&expected_buffer, "${d}\r\n{s}\r\n", .{ expected_row.len, expected_row })
+            try std.fmt.bufPrint(&expected_buffer, "${d}\r\n{s}\r\n", .{ expected_row_for_protocol.len, expected_row_for_protocol })
         else
-            try std.fmt.bufPrint(&expected_buffer, "={d}\r\ntxt:{s}\r\n", .{ expected_row.len + 4, expected_row });
+            try std.fmt.bufPrint(&expected_buffer, "={d}\r\ntxt:{s}\r\n", .{ expected_row_for_protocol.len + 4, expected_row_for_protocol });
         try testing.expectEqualStrings(expected, writer.buffered());
     }
 }
 
 test "SETINFO retains exact printable bytes and clears each label independently" {
     for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |resp| {
-        var provider = Provider.init();
-        defer provider.report.deinit();
-        const context: connection.ConnectionContext = .{ .id = 42, .ptr = &provider, .vtable = &Provider.vtable };
-        var state = connection.LegacyClientState.initWithConnection(&context);
-        state.resp = resp;
-        var unused_store: @import("../store.zig").Store = undefined;
+        var fixture = Fixture.init();
+        defer fixture.deinit();
+        var state = try fixture.state(42);
+        defer state.deinit();
+        state.selectResp(resp);
+        var unused_store: store.Store = undefined;
         var value: [94]u8 = undefined;
         for (&value, 0..) |*byte, index| byte.* = @intCast('!' + index);
         const expected = value;
         const command = try commander.init(testing.allocator, .{ .name = "cLiEnT", .arguments = &.{ "sEtInFo", "lIb-NaMe", &value } });
         try testing.expectEqualStrings("client|setinfo", command.canonical_name);
-        var result = command.execute(testing.io, &unused_store, &state) catch |err| {
+        var result = command.execute(fixture.network.io(), &unused_store, &state) catch |err| {
             command.deinit();
             return err;
         };
@@ -229,36 +186,36 @@ test "SETINFO retains exact printable bytes and clears each label independently"
         @memset(&value, 'x');
         const version = try commander.init(testing.allocator, .{ .name = "CLIENT", .arguments = &.{ "SETINFO", "LiB-vEr", "AbC!~" } });
         defer version.deinit();
-        var version_result = try version.execute(testing.io, &unused_store, &state);
+        var version_result = try version.execute(fixture.network.io(), &unused_store, &state);
         defer version_result.deinit();
-        var snapshot = try context.snapshotCurrent(testing.io, testing.allocator);
+        var snapshot = try state.snapshotCurrent(fixture.network.io(), testing.allocator);
         defer snapshot.deinit();
         try testing.expectEqualStrings(&expected, snapshot.report.values.lib_name);
         try testing.expectEqualStrings("AbC!~", snapshot.report.values.lib_ver);
         const clear = try commander.init(testing.allocator, .{ .name = "CLIENT", .arguments = &.{ "SETINFO", "LIB-NAME", "" } });
         defer clear.deinit();
-        var clear_result = try clear.execute(testing.io, &unused_store, &state);
+        var clear_result = try clear.execute(fixture.network.io(), &unused_store, &state);
         defer clear_result.deinit();
-        try testing.expectEqualStrings("", provider.report._values.lib_name);
-        try testing.expectEqualStrings("AbC!~", provider.report._values.lib_ver);
+        try testing.expectEqualStrings("", state._live_connection.?.report._values.lib_name);
+        try testing.expectEqualStrings("AbC!~", state._live_connection.?.report._values.lib_ver);
         try testing.expectEqualStrings(&expected, snapshot.report.values.lib_name);
-        try testing.expectEqual(resp, state.resp);
+        try testing.expectEqual(resp, state.resp());
     }
 }
 
 test "SETINFO validates attributes and every invalid byte in its recognized handler" {
-    var provider = Provider.init();
-    defer provider.report.deinit();
-    try provider.report.setLibraryInfo(.lib_name, "OldName");
-    try provider.report.setLibraryInfo(.lib_ver, "OldVersion");
-    const context: connection.ConnectionContext = .{ .id = 42, .ptr = &provider, .vtable = &Provider.vtable };
-    var state = connection.LegacyClientState.initWithConnection(&context);
-    var unused_store: @import("../store.zig").Store = undefined;
+    var fixture = Fixture.init();
+    defer fixture.deinit();
+    var state = try fixture.state(42);
+    defer state.deinit();
+    try state.setLibraryInfo(.lib_name, "OldName");
+    try state.setLibraryInfo(.lib_ver, "OldVersion");
+    var unused_store: store.Store = undefined;
     for ([_][]const u8{ "", "UNKNOWN", "LIB-NAME\x00", "LIB-VER\xff" }) |attribute| {
         const command = try commander.init(testing.allocator, .{ .name = "CLIENT", .arguments = &.{ "SETINFO", attribute, "valid" } });
         defer command.deinit();
         try testing.expectEqualStrings("client|setinfo", command.canonical_name);
-        try testing.expectError(error.UnsupportedOption, command.execute(testing.io, &unused_store, &state));
+        try testing.expectError(error.UnsupportedOption, command.execute(fixture.network.io(), &unused_store, &state));
     }
     for (0..256) |number| {
         if (number >= '!' and number <= '~') continue;
@@ -266,12 +223,11 @@ test "SETINFO validates attributes and every invalid byte in its recognized hand
         for ([_][]const u8{ "LIB-NAME", "LIB-VER" }) |attribute| {
             const command = try commander.init(testing.allocator, .{ .name = "CLIENT", .arguments = &.{ "SETINFO", attribute, &bytes } });
             defer command.deinit();
-            try testing.expectError(error.Syntax, command.execute(testing.io, &unused_store, &state));
+            try testing.expectError(error.Syntax, command.execute(fixture.network.io(), &unused_store, &state));
         }
     }
-    try testing.expectEqual(0, provider.label_calls);
-    try testing.expectEqualStrings("OldName", provider.report._values.lib_name);
-    try testing.expectEqualStrings("OldVersion", provider.report._values.lib_ver);
+    try testing.expectEqualStrings("OldName", state._live_connection.?.report._values.lib_name);
+    try testing.expectEqualStrings("OldVersion", state._live_connection.?.report._values.lib_ver);
 }
 
 test "CLIENT INFO releases owners and report locks on every allocation failure" {
@@ -279,21 +235,22 @@ test "CLIENT INFO releases owners and report locks on every allocation failure" 
 }
 
 fn infoAllocation(allocator: std.mem.Allocator) !void {
-    var provider = Provider.init();
-    const context = provider.context();
-    var state = connection.LegacyClientState.initWithConnection(&context);
-    state.db_index = 2;
-    state.resp = protocol.Resp3.resp();
+    var fixture = Fixture.init();
+    defer fixture.deinit();
+    var state = try fixture.state(42);
+    defer state.deinit();
+    state.selectDb(7);
+    state.selectResp(protocol.Resp3.resp());
     defer {
-        testing.expectEqual(2, state.db_index) catch unreachable;
-        testing.expectEqual(protocol.Resp3.resp(), state.resp) catch unreachable;
-        var tx = provider.report._lock.tryBegin() orelse unreachable;
+        testing.expectEqual(7, state.dbIndex()) catch unreachable;
+        testing.expectEqual(protocol.Resp3.resp(), state.resp()) catch unreachable;
+        var tx = state._live_connection.?.report._lock.tryBegin() orelse unreachable;
         tx.end();
     }
-    var unused_store: @import("../store.zig").Store = undefined;
+    var unused_store: store.Store = undefined;
     const command = try commander.init(allocator, .{ .name = "CLIENT", .arguments = &.{"INFO"} });
     defer command.deinit();
-    var result = try command.execute(testing.io, &unused_store, &state);
+    var result = try command.execute(fixture.network.io(), &unused_store, &state);
     defer result.deinit();
     try testing.expectEqualStrings(expected_row, result.value.verbatim);
 }
@@ -303,23 +260,25 @@ test "CLIENT INFO requires connection snapshot access" {
     var data_store = mock.store();
     const command = try commander.init(testing.allocator, .{ .name = "CLIENT", .arguments = &.{"INFO"} });
     defer command.deinit();
-    var state = connection.LegacyClientState.init();
+    var state = connection.ClientState.init(.detached);
+    defer state.deinit();
     try testing.expectError(error.MissingConnectionContext, command.execute(testing.io, &data_store, &state));
 }
 
 test "report formatting brackets IPv6 and clamps or truncates sampled durations" {
-    var provider = Provider.init();
-    const context = provider.context();
-    provider.peer_endpoint = .{ .ip6 = .loopback(40000) };
-    provider.local_endpoint = .{ .ip6 = .loopback(6379) };
-    provider.registered_at = .fromNanoseconds(1_900_000_000);
-    provider.sampled_at = .fromNanoseconds(2_100_000_000);
-    provider.report._values.last_activity = .fromNanoseconds(2_200_000_000);
-    var state = connection.LegacyClientState.initWithConnection(&context);
-    var unused_store: @import("../store.zig").Store = undefined;
+    var fixture = Fixture.init();
+    defer fixture.deinit();
+    var state = try fixture.state(42);
+    defer state.deinit();
+    state._live_connection.?.metadata.peer_endpoint = .{ .ip6 = .loopback(40000) };
+    state._live_connection.?.metadata.local_endpoint = .{ .ip6 = .loopback(6379) };
+    state._live_connection.?.metadata.registered_at = .fromNanoseconds(1_900_000_000);
+    fixture.network.registration_time = .fromNanoseconds(2_100_000_000);
+    state._live_connection.?.report._values.last_activity = .fromNanoseconds(2_200_000_000);
+    var unused_store: store.Store = undefined;
     const command = try commander.init(testing.allocator, .{ .name = "CLIENT", .arguments = &.{"INFO"} });
     defer command.deinit();
-    var result = try command.execute(testing.io, &unused_store, &state);
+    var result = try command.execute(fixture.network.io(), &unused_store, &state);
     defer result.deinit();
     try testing.expectEqualStrings(
         "id=42 addr=[::1]:40000 laddr=[::1]:6379 fd=7 age=0 idle=0 db=7 cmd=get resp=3 " ++
@@ -327,8 +286,8 @@ test "report formatting brackets IPv6 and clamps or truncates sampled durations"
             "name= sub=0 psub=0 ssub=0 watch=0 multi=-1 multi-mem=0 redir=-1\n",
         result.value.verbatim,
     );
-    provider.sampled_at = .fromNanoseconds(1);
-    var earlier = try command.execute(testing.io, &unused_store, &state);
+    fixture.network.registration_time = .fromNanoseconds(1);
+    var earlier = try command.execute(fixture.network.io(), &unused_store, &state);
     defer earlier.deinit();
     try testing.expectEqualStrings(result.value.verbatim, earlier.value.verbatim);
 }
@@ -336,28 +295,30 @@ test "report formatting brackets IPv6 and clamps or truncates sampled durations"
 test "CLIENT LIST sorts complete owned rows and encodes empty and populated lists in both protocols" {
     for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |resp| {
         for ([_][]const u64{ &.{}, &.{42}, &.{ 99, 42, 7 } }) |ids| {
-            var provider = Provider.init();
-            provider.live_ids = ids;
-            const context = provider.context();
-            var state = connection.LegacyClientState.initWithConnection(&context);
-            state.db_index = 2;
-            state.resp = resp;
-            var unused_store: @import("../store.zig").Store = undefined;
+            var fixture = Fixture.init();
+            defer fixture.deinit();
+            try fixture.register(ids);
+            var state = try fixture.state(42);
+            defer state.deinit();
+            state.selectDb(2);
+            state.selectResp(resp);
+            var unused_store: store.Store = undefined;
             const command = try commander.init(testing.allocator, .{ .name = "cLiEnT", .arguments = &.{"lIsT"} });
             try testing.expectEqualStrings("client|list", command.canonical_name);
-            var result = command.execute(testing.io, &unused_store, &state) catch |err| {
+            var result = command.execute(fixture.network.io(), &unused_store, &state) catch |err| {
                 command.deinit();
                 return err;
             };
             command.deinit();
             defer result.deinit();
 
-            @memset(&provider.command, 'x');
-            @memset(&provider.library_name, 'x');
-            @memset(&provider.library_version, 'x');
-            try testing.expectEqual(ids.len, provider.calls);
-            try testing.expectEqual(2, state.db_index);
-            try testing.expectEqual(resp, state.resp);
+            for (fixture.clients[0..fixture.count]) |*client| {
+                client.recordDispatch("changed");
+                try client.setLibraryInfo(.lib_name, "changed");
+                try client.setLibraryInfo(.lib_ver, "changed");
+            }
+            try testing.expectEqual(2, state.dbIndex());
+            try testing.expectEqual(resp, state.resp());
             try testing.expect(result.owned_arena != null);
             try testing.expect(result.value == .verbatim);
 
@@ -387,8 +348,10 @@ test "CLIENT LIST sorts complete owned rows and encodes empty and populated list
                 try expected_wire.writer.print("={d}\r\ntxt:{s}\r\n", .{ expected.written().len + 4, expected.written() });
             }
             try testing.expectEqualStrings(expected_wire.written(), wire.written());
-            var tx = provider.report._lock.tryBegin() orelse return error.ReportLockStillHeld;
-            tx.end();
+            for (fixture.clients[0..fixture.count]) |*client| {
+                var tx = client._live_connection.?.report._lock.tryBegin() orelse return error.ReportLockStillHeld;
+                tx.end();
+            }
         }
     }
 }
@@ -398,25 +361,31 @@ test "CLIENT LIST releases partial snapshots and reply owners on every allocatio
 }
 
 fn listAllocation(allocator: std.mem.Allocator) !void {
-    var provider = Provider.init();
-    provider.live_ids = &.{ 99, 42, 7 };
-    const context = provider.context();
-    var state = connection.LegacyClientState.initWithConnection(&context);
+    var fixture = Fixture.init();
+    defer fixture.deinit();
+    try fixture.register(&.{ 99, 42, 7 });
+    var state = try fixture.state(42);
+    defer state.deinit();
     defer {
-        var tx = provider.report._lock.tryBegin() orelse unreachable;
-        tx.end();
+        var registry_tx = fixture.registry._lock.tryBegin() orelse unreachable;
+        registry_tx.end();
+        for (fixture.clients[0..fixture.count]) |*client| {
+            var tx = client._live_connection.?.report._lock.tryBegin() orelse unreachable;
+            tx.end();
+        }
     }
-    var unused_store: @import("../store.zig").Store = undefined;
+    var unused_store: store.Store = undefined;
     const command = try commander.init(allocator, .{ .name = "CLIENT", .arguments = &.{"LIST"} });
     defer command.deinit();
-    var result = try command.execute(testing.io, &unused_store, &state);
+    var result = try command.execute(fixture.network.io(), &unused_store, &state);
     defer result.deinit();
     try testing.expect(std.mem.startsWith(u8, result.value.verbatim, "id=7 "));
 }
 
 test "CLIENT LIST requires live snapshot access" {
-    var unused_store: @import("../store.zig").Store = undefined;
-    var state = connection.LegacyClientState.init();
+    var unused_store: store.Store = undefined;
+    var state = connection.ClientState.init(.detached);
+    defer state.deinit();
     const command = try commander.init(testing.allocator, .{ .name = "CLIENT", .arguments = &.{"LIST"} });
     defer command.deinit();
     try testing.expectError(error.MissingConnectionContext, command.execute(testing.io, &unused_store, &state));

@@ -288,11 +288,7 @@ fn executeFrame(self: *ClientSession, allocator: std.mem.Allocator, frame: proto
     const state = &self._state;
     state.recordDispatch(command.canonical_name);
 
-    const context = state.commandContext();
-    state._commands.connection_context = &context;
-
-    defer state._commands.connection_context = null;
-    var result = command.execute(self._io, self._data_store, &state._commands) catch |err| {
+    var result = command.execute(self._io, self._data_store, state) catch |err| {
         if (executeErrorResponse(err)) |message| return self.stageReply(.{ .error_reply = message });
 
         self._logger.err("connection: command execution failed", err, @errorReturnTrace());
@@ -300,13 +296,67 @@ fn executeFrame(self: *ClientSession, allocator: std.mem.Allocator, frame: proto
     };
     defer result.deinit();
 
-    state.recordSelection();
     try self.stageReply(result.value);
 }
 
 fn terminalReply(self: *ClientSession, message: []const u8) !void {
     self._close_after_reply = true;
     try self.stageReply(.{ .error_reply = message });
+}
+
+test "command dispatch shares client state with reply encoding and live reports" {
+    const testing = std.testing;
+    const TestNetwork = @import("test_network.zig");
+    var network = TestNetwork.init(testing.io, 0);
+    const io = network.io();
+    var registry = ClientRegistry.init(io, testing.allocator);
+    defer registry.deinit();
+    var mock = store.MockStore.init();
+    mock.num_databases_result = 16;
+    var data_store = mock.store();
+    var session = try ClientSession.init(.{
+        .io = io,
+        .allocator = testing.allocator,
+        .store = &data_store,
+        .logger = logging.NoopLogger.logger(),
+        .id = 42,
+        .stream = TestNetwork.stream(1),
+        .local_endpoint = .{ .ip4 = .loopback(6379) },
+        .registry = &registry,
+        .buffer_size = 64,
+    });
+    defer session.deinit();
+    try registry.register(session.clientState());
+    defer registry.unregister(42);
+
+    const cases = [_]struct { frame: protocol.CommandFrame, prefix: []const u8 }{
+        .{ .frame = .{ .name = "SELECT", .arguments = &.{"2"} }, .prefix = "+OK\r\n" },
+        .{ .frame = .{ .name = "SET", .arguments = &.{ "key", "value" } }, .prefix = "+OK\r\n" },
+        .{ .frame = .{ .name = "HELLO", .arguments = &.{"3"} }, .prefix = "%7\r\n" },
+        .{ .frame = .{ .name = "GET", .arguments = &.{"missing"} }, .prefix = "_\r\n" },
+        .{ .frame = .{ .name = "CLIENT", .arguments = &.{ "SETINFO", "LIB-NAME", "test-client" } }, .prefix = "+OK\r\n" },
+        .{ .frame = .{ .name = "CLIENT", .arguments = &.{"INFO"} }, .prefix = "=" },
+        .{ .frame = .{ .name = "CLIENT", .arguments = &.{"LIST"} }, .prefix = "=" },
+    };
+    for (cases) |case| {
+        try session.executeFrame(testing.allocator, case.frame);
+        defer session.freeReply();
+        try testing.expect(std.mem.startsWith(u8, session._pending, case.prefix));
+        if (std.mem.eql(u8, case.prefix, "=")) {
+            try testing.expect(std.mem.indexOf(u8, session._pending, "id=42 ") != null);
+            try testing.expect(std.mem.indexOf(u8, session._pending, "db=2 ") != null);
+            try testing.expect(std.mem.indexOf(u8, session._pending, "resp=3 lib-name=test-client ") != null);
+        }
+    }
+    try testing.expectEqual(2, mock.last_set_db.?);
+    try testing.expectEqual(2, session.clientState().dbIndex());
+    try testing.expectEqual(protocol.Resp.Version.resp3, session.clientState().resp().version());
+    var snapshots = try registry.snapshotLive(io, testing.allocator);
+    defer snapshots.deinit();
+    try testing.expectEqual(1, snapshots.items.len);
+    const report = snapshots.items[0].report.values;
+    try testing.expectEqual(cases.len, report.total_cmds);
+    try testing.expectEqualStrings("client|list", report.last_command);
 }
 
 fn stageReply(self: *ClientSession, value: protocol.Reply) !void {

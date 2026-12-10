@@ -4,18 +4,21 @@ const commander = @import("../commander.zig");
 const connection = @import("../connection.zig");
 const protocol = @import("../protocol.zig");
 const MockStore = @import("../store/mock_store.zig");
-const TestNetwork = @import("../connection/test_network.zig");
+const TestClient = @import("../connection/test_client.zig");
 const testing = std.testing;
 
 test "HELLO reports the caller's metadata in the current protocol" {
-    const context = TestNetwork.identityContext(std.math.maxInt(i64));
+    const id: u64 = std.math.maxInt(i64);
+    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    defer registry.deinit();
     var mock = MockStore.init();
     var data_store = mock.store();
     for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |selected| {
         for ([_][]const u8{ "HELLO", "hello", "hElLo" }) |name| {
-            var state = connection.LegacyClientState.initWithConnection(&context);
-            state.db_index = 7;
-            state.resp = selected;
+            var state = TestClient.init(&registry, id);
+            defer state.deinit();
+            state.selectDb(7);
+            state.selectResp(selected);
             const command = try commander.init(testing.allocator, .{ .name = name, .arguments = &.{} });
             var result = command.execute(testing.io, &data_store, &state) catch |err| {
                 command.deinit();
@@ -24,18 +27,21 @@ test "HELLO reports the caller's metadata in the current protocol" {
             command.deinit();
             defer result.deinit();
 
-            try expectMetadata(selected, result, context.id);
-            try testing.expectEqual(7, state.db_index);
-            try testing.expectEqual(selected, state.resp);
-            try testing.expect(state.connection_context.? == &context);
+            try expectMetadata(selected, result, id);
+            try testing.expectEqual(7, state.dbIndex());
+            try testing.expectEqual(selected, state.resp());
+            try testing.expectEqual(id, try state.connectionId());
         }
     }
 }
 
 test "HELLO switches repeatedly and versionless requests keep the selected handle" {
-    const context = TestNetwork.identityContext(42);
-    var state = connection.LegacyClientState.initWithConnection(&context);
-    state.db_index = 7;
+    const id: u64 = 42;
+    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    defer registry.deinit();
+    var state = TestClient.init(&registry, id);
+    defer state.deinit();
+    state.selectDb(7);
     var mock = MockStore.init();
     var data_store = mock.store();
     const cases = [_]struct { arguments: []const []const u8, selected: protocol.Resp }{
@@ -53,10 +59,14 @@ test "HELLO switches repeatedly and versionless requests keep the selected handl
         defer command.deinit();
         var result = try command.execute(testing.io, &data_store, &state);
         defer result.deinit();
-        try testing.expectEqual(case.selected, state.resp);
-        try expectMetadata(state.resp, result, context.id);
-        try testing.expectEqual(7, state.db_index);
-        try testing.expect(state.connection_context.? == &context);
+        try testing.expectEqual(case.selected, state.resp());
+        try expectMetadata(state.resp(), result, id);
+        try testing.expectEqual(7, state.dbIndex());
+        try testing.expectEqual(id, try state.connectionId());
+        var snapshot = try state.snapshotCurrent(testing.io, testing.allocator);
+        defer snapshot.deinit();
+        try testing.expectEqual(7, snapshot.report.values.db_index);
+        try testing.expectEqual(case.selected.version(), snapshot.report.values.resp);
     }
 }
 
@@ -69,15 +79,22 @@ test "HELLO metadata allocation failures release owners and preserve the prior h
 }
 
 fn metadataAllocation(allocator: std.mem.Allocator, current: protocol.Resp, arguments: []const []const u8, selected: protocol.Resp) !void {
-    const context = TestNetwork.identityContext(42);
-    var state = connection.LegacyClientState.initWithConnection(&context);
-    state.db_index = 2;
-    state.resp = current;
+    const id: u64 = 42;
+    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    defer registry.deinit();
+    var state = TestClient.init(&registry, id);
+    defer state.deinit();
+    state.selectDb(2);
+    state.selectResp(current);
     var succeeded = false;
     defer {
-        testing.expectEqual(2, state.db_index) catch unreachable;
-        testing.expectEqual(if (succeeded) selected else current, state.resp) catch unreachable;
-        testing.expect(state.connection_context.? == &context) catch unreachable;
+        testing.expectEqual(2, state.dbIndex()) catch unreachable;
+        testing.expectEqual(if (succeeded) selected else current, state.resp()) catch unreachable;
+        testing.expectEqual(id, state.connectionId() catch unreachable) catch unreachable;
+        var snapshot = state.snapshotCurrent(testing.io, testing.allocator) catch unreachable;
+        defer snapshot.deinit();
+        testing.expectEqual(2, snapshot.report.values.db_index) catch unreachable;
+        testing.expectEqual((if (succeeded) selected else current).version(), snapshot.report.values.resp) catch unreachable;
     }
     var mock = MockStore.init();
     var data_store = mock.store();
@@ -86,11 +103,13 @@ fn metadataAllocation(allocator: std.mem.Allocator, current: protocol.Resp, argu
     var result = try command.execute(testing.io, &data_store, &state);
     defer result.deinit();
     succeeded = true;
-    try expectMetadata(state.resp, result, context.id);
+    try expectMetadata(state.resp(), result, id);
 }
 
 test "invalid HELLO requests preserve state and are rejected before metadata allocation" {
-    const context = TestNetwork.identityContext(42);
+    const id: u64 = 42;
+    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    defer registry.deinit();
     var mock = MockStore.init();
     var data_store = mock.store();
     const cases = [_]struct { arguments: []const []const u8, err: anyerror }{
@@ -113,16 +132,17 @@ test "invalid HELLO requests preserve state and are rejected before metadata all
     };
     for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |current| {
         for (cases) |case| {
-            var state = connection.LegacyClientState.initWithConnection(&context);
-            state.db_index = 2;
-            state.resp = current;
+            var state = TestClient.init(&registry, id);
+            defer state.deinit();
+            state.selectDb(2);
+            state.selectResp(current);
             var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
             const command = try commander.init(failing.allocator(), .{ .name = "HELLO", .arguments = case.arguments });
             defer command.deinit();
             try testing.expectError(case.err, command.execute(testing.io, &data_store, &state));
-            try testing.expectEqual(2, state.db_index);
-            try testing.expectEqual(current, state.resp);
-            try testing.expect(state.connection_context.? == &context);
+            try testing.expectEqual(2, state.dbIndex());
+            try testing.expectEqual(current, state.resp());
+            try testing.expectEqual(id, try state.connectionId());
         }
     }
 }
@@ -158,13 +178,14 @@ fn expectMetadata(selected: protocol.Resp, result: commander.Commander.Result, i
 }
 
 test "HELLO rejects execution without a connection context" {
-    var state = connection.LegacyClientState.init();
+    var state = connection.ClientState.init(.detached);
+    defer state.deinit();
     var mock = MockStore.init();
     var data_store = mock.store();
     for ([_][]const []const u8{ &.{}, &.{"2"}, &.{"3"} }) |arguments| {
         const command = try commander.init(testing.allocator, .{ .name = "HELLO", .arguments = arguments });
         defer command.deinit();
         try testing.expectError(error.MissingConnectionContext, command.execute(testing.io, &data_store, &state));
-        try testing.expectEqual(protocol.Resp2.resp(), state.resp);
+        try testing.expectEqual(protocol.Resp2.resp(), state.resp());
     }
 }

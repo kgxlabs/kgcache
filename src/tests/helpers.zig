@@ -5,7 +5,7 @@ const commander = @import("../commander.zig");
 const CommandFrame = @import("../protocol/command_frame.zig");
 const store = @import("../store.zig");
 const connection = @import("../connection.zig");
-const LegacyClientState = connection.LegacyClientState;
+const ClientState = connection.ClientState;
 const DefaultStorage = @import("../storage/default_storage.zig");
 const persistence = @import("../persistence.zig");
 const PersistenceState = @import("../persistence_state.zig");
@@ -21,7 +21,8 @@ pub fn executeWithMemoryStore(command: commander.Commander) anyerror!commander.C
     var memory_store = store.MemoryStore.init(testing.allocator, &.{default_storage.storage()}, kgc_backend.snapshot(), null);
     var data_store = memory_store.store();
     defer data_store.deinit();
-    var client_state: LegacyClientState = .{};
+    var client_state = ClientState.init(.detached);
+    defer client_state.deinit();
 
     return command.execute(testing.io, &data_store, &client_state);
 }
