@@ -151,7 +151,7 @@ pub fn process(self: *ClientSession, signals: ReadySignals, budget: ProcessingBu
     if (self._server_reservation == null or self._admission == null) return error.InvalidSessionOwnership;
 
     errdefer self._lifecycle = .finished;
-    self._read_blocked = self._read_blocked or signals.readable or signals.read_closed or signals.has_error;
+    if (signals.readable or signals.read_closed or signals.has_error) self._read_blocked = false;
     if (signals.writable or signals.has_error) self._write_blocked = false;
 
     const started = std.Io.Clock.awake.now(self._io);
