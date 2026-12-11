@@ -45,6 +45,7 @@ test {
     _ = @import("expiration.zig");
     _ = @import("cron.zig");
     _ = @import("connection/session_tests.zig");
+    _ = @import("connection/transport.zig");
     const session_process_tests = @import("connection/session_process_tests.zig");
     _ = session_process_tests;
     const worker = @import("connection/worker.zig");

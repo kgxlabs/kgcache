@@ -49,7 +49,7 @@ pub const InitConfig = struct {
     scheduling: Scheduling,
     local_endpoint: LocalEndpointFn,
     spawn_worker: ?SpawnWorkerFn = null,
-    transport: transport.Interface = .{},
+    transport: ?transport.Interface = null,
 };
 
 const OwnedConnection = union(enum) {
@@ -87,6 +87,7 @@ _event_buffer: Poller.Interface.EventBuffer = undefined,
 pub fn init(config: InitConfig) !ClientWorker {
     try config.scheduling.validate();
 
+    const worker_transport = config.transport orelse try transport.init();
     const capacity = try CapacityCalculator.init(config.io, config.capacity, std.Io.Clock.awake.now(config.io));
     var poller = try Poller.init(config.allocator);
     errdefer poller.deinit();
@@ -107,7 +108,7 @@ pub fn init(config: InitConfig) !ClientWorker {
         ._buffer_size = config.buffer_size,
         ._scheduling = config.scheduling,
         ._local_endpoint = config.local_endpoint,
-        ._transport = config.transport,
+        ._transport = worker_transport,
         ._spawn_worker = config.spawn_worker orelse spawnWorkerThread,
     };
 }
@@ -798,7 +799,7 @@ const SessionSetupTest = struct {
         worker._store = &data_store;
         worker._registry = &registry;
         worker._buffer_size = 16;
-        worker._transport = .{};
+        worker._transport = try transport.init();
         worker._local_endpoint = TestNetwork.localEndpoint;
         worker._sessions = .init(allocator);
         defer worker._sessions.deinit();

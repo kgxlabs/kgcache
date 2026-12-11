@@ -100,11 +100,12 @@ pub const InitConfig = struct {
     stream: std.Io.net.Stream,
     registry: *ClientRegistry,
     buffer_size: usize,
-    transport: transport.Interface = .{},
+    transport: ?transport.Interface = null,
     local_endpoint: ?std.Io.net.IpAddress = null,
 };
 
 pub fn init(config: InitConfig) !ClientSession {
+    const session_transport = config.transport orelse try transport.init();
     const local_endpoint = config.local_endpoint orelse try socket_metadata.localEndpoint(config.io, config.stream.socket.handle);
     const buffer = InputBuffer.init(config.allocator, config.buffer_size) catch |err| {
         config.logger.err("connection: failed to allocate buffer", err, @errorReturnTrace());
@@ -126,7 +127,7 @@ pub fn init(config: InitConfig) !ClientSession {
 
     return .{
         ._io = config.io,
-        ._transport = config.transport,
+        ._transport = session_transport,
         ._allocator = config.allocator,
         ._data_store = config.store,
         ._logger = config.logger,
