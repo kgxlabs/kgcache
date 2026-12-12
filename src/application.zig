@@ -54,11 +54,20 @@ var shutdown_event: std.Io.Event = .unset;
 var shutdown_signal_number: std.atomic.Value(u32) = .init(0);
 var shutdown_io: std.Io = undefined;
 
-const ShutdownHandlers = struct {
+const ServerSignalHandlers = struct {
+    previous_pipe: std.posix.Sigaction,
     previous_int: std.posix.Sigaction,
     previous_term: std.posix.Sigaction,
 
-    fn install(io: std.Io) ShutdownHandlers {
+    fn install(io: std.Io) ServerSignalHandlers {
+        const ignore_pipe: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var previous_pipe: std.posix.Sigaction = undefined;
+        std.posix.sigaction(.PIPE, &ignore_pipe, &previous_pipe);
+
         shutdown_io = io;
         shutdown_signal_number.store(0, .release);
         shutdown_event.reset();
@@ -82,14 +91,16 @@ const ShutdownHandlers = struct {
         std.posix.sigaction(.TERM, &action, &previous_term);
 
         return .{
+            .previous_pipe = previous_pipe,
             .previous_int = previous_int,
             .previous_term = previous_term,
         };
     }
 
-    fn restore(self: ShutdownHandlers) void {
+    fn restore(self: ServerSignalHandlers) void {
         std.posix.sigaction(.INT, &self.previous_int, null);
         std.posix.sigaction(.TERM, &self.previous_term, null);
+        std.posix.sigaction(.PIPE, &self.previous_pipe, null);
     }
 };
 
@@ -148,8 +159,10 @@ pub fn run(init: std.process.Init, logger: logging.Logger, options: Options) !vo
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
 
-    const shutdown_handlers = ShutdownHandlers.install(init.io);
-    defer shutdown_handlers.restore();
+    // Zig has already set up I/O. Restore its SIGPIPE action after worker
+    // joins and socket cleanup, before Zig tears down the runtime.
+    const signal_handlers = ServerSignalHandlers.install(init.io);
+    defer signal_handlers.restore();
 
     const server = Server.create(init.io, gpa.allocator(), config, logger, .{
         .lifecycle_hooks = lifecycle_context.lifecycleHooks(),

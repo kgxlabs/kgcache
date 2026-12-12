@@ -1,4 +1,8 @@
 const std = @import("std");
+const connection_testing = @import("connection/testing.zig");
+const ClientWorker = @import("connection/worker.zig");
+const ConnectionManager = @import("connection/manager.zig");
+const Poller = @import("connection/poller.zig");
 const Server = @import("server.zig");
 const Config = @import("config.zig");
 const PersistenceState = @import("persistence_state.zig");
@@ -494,16 +498,20 @@ const PollObserver = struct {
     save_reaped: bool = false,
     rewrite_running_after_save: std.Io.Event = .unset,
     polled_before_drain: bool = false,
+    manager: *ConnectionManager = undefined,
+    polled_before_worker_cleanup: bool = false,
     polls: usize = 0,
 
     fn install(self: *PollObserver, server: *Server) void {
         active = self;
+        self.manager = &server._connection_manager;
         server._persistence_state._process.wait_pid = wait;
     }
 
     fn wait(pid: std.posix.pid_t) anyerror!?u32 {
         const self = active;
         self.polls += 1;
+        if (!self.manager.isClosed()) self.polled_before_worker_cleanup = true;
         if (self.drain.count.load(.acquire) != 1) self.polled_before_drain = true;
         const result = try self.original.wait_pid(pid);
         if (pid == self.save_pid and result != null) self.save_reaped = true;
@@ -607,80 +615,6 @@ fn expectValue(server: *Server, key: []const u8, expected: []const u8) !void {
     defer loaded.deinit();
     try testing.expectEqualStrings(expected, loaded.value.string);
 }
-
-const BgsaveClientIo = struct {
-    base_io: std.Io,
-    request_sent: std.atomic.Value(bool) = .init(false),
-    write_entered: std.Io.Event = .unset,
-    release_write: std.Io.Event = .unset,
-    shutdown_called: std.Io.Event = .unset,
-    fail_shutdown: bool,
-    vtable: std.Io.VTable = undefined,
-
-    const request = "*1\r\n$6\r\nBGSAVE\r\n";
-
-    fn io(self: *BgsaveClientIo) std.Io {
-        self.vtable = self.base_io.vtable.*;
-        self.vtable.netRead = netRead;
-        self.vtable.netWrite = netWrite;
-        self.vtable.netClose = netClose;
-        self.vtable.netShutdown = netShutdown;
-        self.vtable.now = now;
-        return .{ .userdata = self, .vtable = &self.vtable };
-    }
-
-    fn stream() std.Io.net.Stream {
-        return .{ .socket = .{ .handle = 1, .address = .{ .ip4 = .loopback(40000) } } };
-    }
-
-    fn localEndpoint(_: std.Io, _: std.Io.net.Socket.Handle) anyerror!std.Io.net.IpAddress {
-        return .{ .ip4 = .loopback(6379) };
-    }
-
-    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-        const self: *BgsaveClientIo = @ptrCast(@alignCast(userdata));
-        return self.base_io.vtable.now(self.base_io.userdata, clock);
-    }
-
-    fn netRead(
-        userdata: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        data: [][]u8,
-    ) std.Io.net.Stream.Reader.Error!usize {
-        const self: *BgsaveClientIo = @ptrCast(@alignCast(userdata));
-        if (self.request_sent.swap(true, .acq_rel)) return 0;
-        @memcpy(data[0][0..request.len], request);
-        return request.len;
-    }
-
-    fn netWrite(
-        userdata: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        header: []const u8,
-        data: []const []const u8,
-        splat: usize,
-    ) std.Io.net.Stream.Writer.Error!usize {
-        const self: *BgsaveClientIo = @ptrCast(@alignCast(userdata));
-        self.write_entered.set(self.base_io);
-        self.release_write.waitUncancelable(self.base_io);
-        var bytes_written = header.len;
-        for (data[0 .. data.len - 1]) |part| bytes_written += part.len;
-        if (splat > 0) bytes_written += data[data.len - 1].len * splat;
-        return bytes_written;
-    }
-
-    fn netShutdown(
-        userdata: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        _: std.Io.net.ShutdownHow,
-    ) std.Io.net.ShutdownError!void {
-        const self: *BgsaveClientIo = @ptrCast(@alignCast(userdata));
-        self.shutdown_called.set(self.base_io);
-        if (self.fail_shutdown) return error.ConnectionAborted;
-    }
-
-    fn netClose(_: ?*anyopaque, _: []const std.Io.net.Socket.Handle) void {}
-};
 
 const SnapshotFileObserver = struct {
     var first_file: ?std.Io.File = null;
@@ -992,27 +926,45 @@ fn runWorkerBgsaveShutdown(fail_shutdown: bool, fail_child: bool) !void {
 
     var poll: PollObserver = .{ .original = server._persistence_state._process, .drain = &observer };
     poll.install(server);
-    var client: BgsaveClientIo = .{ .base_io = testing.io, .fail_shutdown = fail_shutdown };
-    defer client.release_write.set(testing.io);
-    server._connection_manager._io = client.io();
-    server._connection_manager._local_endpoint = BgsaveClientIo.localEndpoint;
-    try server._connection_manager.start(BgsaveClientIo.stream());
-    client.write_entered.waitUncancelable(testing.io);
+    const WakeFailure = struct {
+        var enabled: std.atomic.Value(bool) = .init(false);
+        var vtable: Poller.Interface.VTable = undefined;
+        var original_wake: *const fn (*anyopaque) anyerror!void = undefined;
+
+        fn spawn(worker: *ClientWorker) std.Thread.SpawnError!std.Thread {
+            vtable = worker._poller.vtable.*;
+            original_wake = vtable.wake;
+            vtable.wake = wake;
+            worker._poller.vtable = &vtable;
+            return std.Thread.spawn(.{}, ClientWorker.threadMain, .{worker});
+        }
+
+        fn wake(ptr: *anyopaque) !void {
+            if (enabled.load(.acquire)) return error.TestWakeFailed;
+            try original_wake(ptr);
+        }
+    };
+    WakeFailure.enabled.store(false, .release);
+    server._connection_manager._spawn_worker = WakeFailure.spawn;
+    server._connection_manager._capacity_settings = connection_testing.managerSettings(server._connection_manager._connection_buffer_size);
+    try server._connection_manager.start(1);
+    const client = try connection_testing.connect(&server._connection_manager);
+    defer client.close(testing.io);
+    try connection_testing.send(client, "*1\r\n$6\r\nBGSAVE\r\n");
+    try connection_testing.expectReply(client, "+Background saving started\r\n");
+    const pid = try gate.awaitReady();
+
+    WakeFailure.enabled.store(fail_shutdown, .release);
 
     var task: DestroyTask = .{ .server = server, .io = testing.io };
     const thread = try std.Thread.spawn(.{}, DestroyTask.run, .{&task});
     var joined = false;
     defer if (!joined) {
-        client.release_write.set(testing.io);
         gate.release();
         thread.join();
         server_destroyed = true;
     };
 
-    try expectShutdownWaiting(&client.shutdown_called, &task);
-    try testing.expectEqual(@as(usize, 0), observer.count.load(.acquire));
-    client.release_write.set(testing.io);
-    const pid = try gate.awaitReady();
     try expectShutdownWaiting(&observer.entered, &task);
     gate.release();
     thread.join();
@@ -1022,6 +974,7 @@ fn runWorkerBgsaveShutdown(fail_shutdown: bool, fail_child: bool) !void {
     try testing.expectEqual(@as(usize, 1), observer.count.load(.acquire));
     try testing.expect(!poll.polled_before_drain);
     try testing.expect(poll.polls > 0);
+    try testing.expect(!poll.polled_before_worker_cleanup);
     if (fail_child) {
         var child_errors: usize = 0;
         for (logger.recordedEvents()) |event| {
@@ -1032,7 +985,7 @@ fn runWorkerBgsaveShutdown(fail_shutdown: bool, fail_child: bool) !void {
         try testing.expectEqual(@as(usize, 1), child_errors);
     }
     if (fail_shutdown) {
-        try testing.expectEqual(error.ConnectionAborted, task.err.?);
+        try testing.expectEqual(error.TestWakeFailed, task.err.?);
     } else {
         try testing.expectEqual(null, task.err);
     }
@@ -1043,7 +996,7 @@ fn runWorkerBgsaveShutdown(fail_shutdown: bool, fail_child: bool) !void {
     try expectValue(restarted, "worker-key", if (fail_child) "previous" else "from-worker");
 }
 
-test "shutdown drains a BGSAVE started by a client worker while workers join" {
+test "shutdown joins pooled workers before draining a client BGSAVE" {
     try runWorkerBgsaveShutdown(false, false);
 }
 

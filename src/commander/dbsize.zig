@@ -16,7 +16,7 @@ pub fn commander(self: *DBSize) Commander {
 const vtable = Commander.VTable{ .execute = execute, .deinit = deinit };
 
 fn execute(_: *anyopaque, _: std.Io, data_store: *store.Store, client_state: *Commander.ClientState) anyerror!Commander.Result {
-    const size = try data_store.dbsize(client_state.db_index);
+    const size = try data_store.dbsize(client_state.dbIndex());
     return Commander.Result.borrowed(.{ .integer = @intCast(size) });
 }
 
@@ -46,7 +46,8 @@ test "execute returns the current database size" {
     var mock_store = MockStore.init();
     mock_store.dbsize_result = 42;
     var data_store = mock_store.store();
-    var client_state: Commander.ClientState = .{};
+    var client_state = Commander.ClientState.init(.detached);
+    defer client_state.deinit();
 
     var result = try command.execute(testing.io, &data_store, &client_state);
     defer result.deinit();

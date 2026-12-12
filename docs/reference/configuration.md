@@ -27,11 +27,32 @@ CLI settings. Settings are read once at startup; there is no live CONFIG API.
 | `port` | `6379` | 0 through 65535; 0 requests an OS-selected port |
 | `reuse-address` | `yes` | `yes` or `no`; controls SO_REUSEADDR |
 | `connection-buffer-size` | `1024` | Bytes, 1 through the maximum machine word; initial capacity is clamped to 1 MiB |
+| `client-buffer-memory-limit` | `268435456` | Shared client buffer budget in bytes (256 MiB); positive machine word, at least the clamped initial input capacity |
+| `maxclients` | `10000` | 1 through 4294967295; shared limit on queued, initializing, and active client connections |
+| `threads` | `4` | 1 through 128; connection worker count |
 | `databases` | `16` | 1 through 4294967295; valid SELECT indices are 0 through count minus 1 |
 
 The buffer setting does not change the fixed
 [request limits](protocol.md#request-limits). There is no `maxmemory` setting.
 Port 0 creates an ephemeral listener; it does not disable TCP.
+
+The client buffer budget covers input capacity, pending replies, and temporary
+copies during input growth. It is shared across all workers and is not allocated
+up front. Input buffers retain their capacity until disconnect. This budget does
+not cover stored data, session metadata, kernel buffers, or all temporary command
+allocations, so it is not a total process-memory limit.
+
+New connections are closed when connection or buffer capacity is exhausted.
+An active connection is closed if its next buffer reservation cannot fit.
+`maxclients` is an upper bound; memory pressure, worker overload, and operating
+system descriptor limits can prevent reaching it.
+
+The default scheduling policy targets general-purpose cache traffic. Each worker
+allows up to `min(128, maxclients)` unfinished setups, attempts 8 setups per pass,
+and runs up to 8 session turns per pass. A turn allows 32 commands, 64 KiB of
+reads, 64 KiB of writes, and 250 microseconds of processing. Time checks happen
+between operations and cannot preempt a slow command. These scheduling values
+are internal defaults, not configuration directives or measured latency guarantees.
 
 ## Persistence
 
