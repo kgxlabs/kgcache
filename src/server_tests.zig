@@ -253,7 +253,6 @@ test "server destroy keeps Store alive until a connection command finishes" {
     server._store = blocking_store.interface();
     defer blocking_store.release_command.set(testing.io);
 
-    server._connection_manager._capacity_settings = connection_testing.managerSettings(server._connection_manager._connection_buffer_size);
     try server._connection_manager.start(1);
     const worker = server._connection_manager._workers.items[0];
     const client = try connection_testing.connect(&server._connection_manager);
@@ -662,6 +661,7 @@ test "writes survive a simulated restart" {
 test "servers keep separate hook contexts through run failure and destroy" {
     const testing = std.testing;
     const Context = struct {
+        server: *Server = undefined,
         ready_count: usize = 0,
         drain_count: usize = 0,
 
@@ -669,6 +669,10 @@ test "servers keep separate hook contexts through run failure and destroy" {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.ready_count += 1;
             try testing.expect(address.getPort() != 0);
+            try testing.expectEqual(self.server._config.threads, self.server._connection_manager._workers.items.len);
+            for (self.server._connection_manager._workers.items) |worker| {
+                try testing.expectEqual(.running, worker._admission.lifecycle());
+            }
             return error.TestReadyFailure;
         }
 
@@ -690,6 +694,8 @@ test "servers keep separate hook contexts through run failure and destroy" {
     });
     var b_live = true;
     defer if (b_live) b.destroy(.cleanup) catch unreachable;
+    first.server = a;
+    second.server = b;
     try testing.expectError(error.TestReadyFailure, a.run());
     try testing.expectEqual(@as(usize, 1), first.ready_count);
     try testing.expectEqual(@as(usize, 0), second.ready_count);
@@ -704,6 +710,39 @@ test "servers keep separate hook contexts through run failure and destroy" {
     try testing.expectEqual(@as(usize, 1), second.drain_count);
     try testing.expectEqual(@as(usize, 1), first.ready_count);
     try testing.expectEqual(@as(usize, 1), first.drain_count);
+}
+
+test "worker startup failure rolls back the pool without announcing readiness" {
+    const testing = std.testing;
+    const ClientWorker = @import("connection/worker.zig");
+    const Context = struct {
+        ready_count: usize = 0,
+
+        fn ready(ptr: *anyopaque, _: std.Io.net.IpAddress) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.ready_count += 1;
+        }
+
+        fn spawn(worker: *ClientWorker) std.Thread.SpawnError!std.Thread {
+            if (worker.id() == 1) return error.ThreadQuotaExceeded;
+            return std.Thread.spawn(.{}, ClientWorker.threadMain, .{worker});
+        }
+    };
+    var context: Context = .{};
+    var logger = logging.TestLogger.init();
+    const server = try Server.create(testing.io, testing.allocator, .{ .port = 0, .threads = 2 }, logger.logger(), .{
+        .lifecycle_hooks = .{ .context = &context, .on_ready = Context.ready },
+    });
+    defer server.destroy(.cleanup) catch unreachable;
+    server._connection_manager._spawn_worker = Context.spawn;
+    try testing.expectError(error.ThreadQuotaExceeded, server.run());
+    try testing.expectEqual(0, context.ready_count);
+    try testing.expectEqual(0, server._connection_manager._workers.items.len);
+    try testing.expectEqual(0, server._connection_manager._worker_selector._workers.items.len);
+    try testing.expect(server._cron_thread == null);
+    for (logger.recordedEvents()) |event| {
+        try testing.expect(!std.mem.startsWith(u8, event.message(), "server: started"));
+    }
 }
 
 test "server without hooks binds, starts cron, and cleans up after accept failure" {
@@ -723,7 +762,6 @@ test "server without hooks binds, starts cron, and cleans up after accept failur
     };
     const server = try Server.create(testing.io, testing.allocator, .{ .port = 0 }, logging.NoopLogger.logger(), .{});
     defer server.destroy(.cleanup) catch unreachable;
-    server._connection_manager._capacity_settings = connection_testing.managerSettings(server._connection_manager._connection_buffer_size);
     var accept: Accept = .{ .server = server };
     Accept.active = &accept;
     var vtable = testing.io.vtable.*;
@@ -774,7 +812,6 @@ test "worker failure cancels an idle accept and returns its source error" {
     var logger = logging.TestLogger.init();
     const server = try Server.create(testing.io, testing.allocator, .{ .port = 0, .threads = 1 }, logger.logger(), .{});
     defer server.destroy(.cleanup) catch unreachable;
-    server._connection_manager._capacity_settings = connection_testing.managerSettings(server._connection_manager._connection_buffer_size);
     server._connection_manager._spawn_worker = Context.spawn;
     var vtable = testing.io.vtable.*;
     vtable.netAccept = Context.accept;

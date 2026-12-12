@@ -8,6 +8,7 @@ const Config = @import("config.zig");
 const cron = @import("cron.zig");
 const connection = @import("connection.zig");
 const ConnectionManager = connection.ConnectionManager;
+const settings = connection.settings;
 const time = @import("time.zig");
 const logging = @import("logger.zig");
 const persistence_drain = @import("persistence/drain.zig");
@@ -69,6 +70,7 @@ _cron_thread: ?std.Thread = null,
 // corruption. Heap allocation gives `self` a permanent address before any
 // self-referential field is built.
 pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: logging.Logger, options: Options) !*Server {
+    const capacity_settings = try settings.general(config);
     const self = try allocator.create(Server);
     errdefer allocator.destroy(self);
 
@@ -154,13 +156,16 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
         maybe_aof_journal,
     );
     self._store = self._mem_store.store();
-    self._connection_manager = ConnectionManager.init(.{ .default = .{
-        .io = io,
-        .allocator = allocator,
-        .logger = logger,
-        .data_store = &self._store,
-        .failure_handler = .{ .context = self, .notify = reportWorkerFailure },
-        .connection_buffer_size = config.connection_buffer_size,
+    self._connection_manager = ConnectionManager.init(.{ .with_runtime_config = .{
+        .params = .{
+            .io = io,
+            .allocator = allocator,
+            .logger = logger,
+            .data_store = &self._store,
+            .failure_handler = .{ .context = self, .notify = reportWorkerFailure },
+            .connection_buffer_size = config.connection_buffer_size,
+        },
+        .options = .{ .capacity_settings = capacity_settings },
     } });
     errdefer self._connection_manager.deinit() catch |err| {
         logger.err("server: failed to deinitialize connection manager after startup failure", err, @errorReturnTrace());
@@ -206,6 +211,8 @@ pub fn run(self: *Server) !void {
     try self.startCron();
     defer self.stopCron();
 
+    try self._connection_manager.start(self._config.threads);
+
     var log_buffer: [96]u8 = undefined;
     const started_message = std.fmt.bufPrint(
         &log_buffer,
@@ -218,8 +225,6 @@ pub fn run(self: *Server) !void {
     if (self._lifecycle_hooks) |hooks| {
         try hooks.notifyReady(self._listener.?.socket.address);
     }
-
-    try self._connection_manager.start(self._config.threads);
 
     // This will shutdown the server if a failure occurs in a worker meaning it will shutdown all healthy workers too.
     // TODO: investigate the recovery paths (and how other people handle this scenarios) tracked here: https://github.com/kgxlabs/kgcache/issues/290
