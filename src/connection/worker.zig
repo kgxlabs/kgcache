@@ -22,6 +22,13 @@ pub const DeinitError = error{ WorkerNotJoined, WorkerSessionsNotDrained, Admiss
 pub const LocalEndpointFn = *const fn (std.Io, std.Io.net.Socket.Handle) anyerror!std.Io.net.IpAddress;
 pub const SpawnWorkerFn = *const fn (*ClientWorker) std.Thread.SpawnError!std.Thread;
 
+// The context is borrowed until the worker has joined and registration has ended.
+// The callback must be thread-safe and must not join or destroy workers.
+pub const FailureHandler = struct {
+    context: *anyopaque,
+    notify: *const fn (*anyopaque, WorkerId, anyerror) void,
+};
+
 pub const Scheduling = struct {
     setup_attempts_per_pass: usize,
     process_calls_per_pass: usize,
@@ -42,6 +49,7 @@ pub const InitConfig = struct {
     logger: logging.Logger,
     store: *store.Store,
     registry: *ClientRegistry,
+    failure_handler: FailureHandler,
     buffer_size: usize,
     worker_id: WorkerId,
     capacity: CapacityCalculator.Config,
@@ -68,6 +76,7 @@ _allocator: std.mem.Allocator,
 _logger: logging.Logger,
 _store: *store.Store,
 _registry: *ClientRegistry,
+_failure_handler: FailureHandler,
 _worker_id: WorkerId,
 _capacity: CapacityCalculator,
 _admission: Admission,
@@ -100,6 +109,7 @@ pub fn init(config: InitConfig) !ClientWorker {
         ._logger = config.logger,
         ._store = config.store,
         ._registry = config.registry,
+        ._failure_handler = config.failure_handler,
         ._worker_id = config.worker_id,
         ._capacity = capacity,
         ._admission = admission,
@@ -428,8 +438,7 @@ fn recordReadyQueueTiming(self: *ClientWorker, served_wait_ns: ?std.Io.Duration,
 fn finishRun(self: *ClientWorker) void {
     self._admission.requestStop();
     self.closeAllOwned() catch |err| {
-        self._admission.markFailed();
-        self._logger.err("worker: failed to drain owned connections", err, @errorReturnTrace());
+        self.reportFatalWorkerFailure(err, @errorReturnTrace());
         return;
     };
     self._admission.markClosed();
@@ -508,9 +517,13 @@ fn reportFatalWorkerFailure(self: *ClientWorker, err: anyerror, trace: ?*std.bui
 // Must signal server supervision and reliably unblock failed backend waits.
 // The trace is borrowed only for this call. Never retain its pointer.
 fn publishFatalFailure(self: *ClientWorker, err: anyerror, trace: ?*std.builtin.StackTrace) void {
-    _ = .{ self, trace };
-    _ = @errorName(err);
-    @panic("ClientWorker.publishFatalFailure is not implemented");
+    // Do not depend on the backend wake operation that may have just failed.
+    self.interruptFailedWait();
+    self._failure_handler.notify(self._failure_handler.context, self._worker_id, err);
+
+    var buffer: [64]u8 = undefined;
+    const message = std.fmt.bufPrint(&buffer, "worker {d}: fatal failure", .{self._worker_id}) catch unreachable;
+    self._logger.err(message, err, trace);
 }
 
 fn interruptFailedWait(self: *ClientWorker) void {
@@ -894,6 +907,7 @@ test "worker serves another session during backpressure and returns charges on s
         .logger = logging.NoopLogger.logger(),
         .store = &data_store,
         .registry = &registry,
+        .failure_handler = .{ .context = &data_store, .notify = connection_testing.unexpectedWorkerFailure },
         .buffer_size = 64,
         .worker_id = 0,
         .local_endpoint = TestNetwork.localEndpoint,

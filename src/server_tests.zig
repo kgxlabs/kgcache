@@ -736,3 +736,71 @@ test "server without hooks binds, starts cron, and cleans up after accept failur
     try testing.expect(server._cron_thread == null);
     try testing.expectEqual(@as(c_int, -1), std.c.fcntl(listener.handle, std.posix.F.GETFD));
 }
+
+test "worker failure cancels an idle accept and returns its source error" {
+    const testing = std.testing;
+    const ClientWorker = @import("connection/worker.zig");
+    const Poller = @import("connection/poller.zig");
+    const Context = struct {
+        var active: *@This() = undefined;
+
+        accepting: std.Io.Event = .unset,
+        poller_vtable: Poller.Interface.VTable = undefined,
+
+        fn spawn(worker: *ClientWorker) std.Thread.SpawnError!std.Thread {
+            active.poller_vtable = worker._poller.vtable.*;
+            active.poller_vtable.wait = failWait;
+            worker._poller.vtable = &active.poller_vtable;
+            return std.Thread.spawn(.{}, ClientWorker.threadMain, .{worker});
+        }
+
+        fn failWait(_: *anyopaque, _: *Poller.Interface.EventBuffer, _: ?time.DurationMs) ![]Poller.Interface.Event {
+            try active.accepting.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            return error.TestWorkerWaitFailed;
+        }
+
+        fn accept(userdata: ?*anyopaque, handle: std.Io.net.Socket.Handle, options: std.Io.net.Server.AcceptOptions) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+            active.accepting.set(testing.io);
+            return testing.io.vtable.netAccept(userdata, handle, options);
+        }
+
+        fn timeout() anyerror!void {
+            try std.Io.sleep(testing.io, .fromSeconds(5), .awake);
+            return error.TestServerTimedOut;
+        }
+    };
+    var context: Context = .{};
+    Context.active = &context;
+    var logger = logging.TestLogger.init();
+    const server = try Server.create(testing.io, testing.allocator, .{ .port = 0, .threads = 1 }, logger.logger(), .{});
+    defer server.destroy(.cleanup) catch unreachable;
+    server._connection_manager._capacity_settings = connection_testing.managerSettings(server._connection_manager._connection_buffer_size);
+    server._connection_manager._spawn_worker = Context.spawn;
+    var vtable = testing.io.vtable.*;
+    vtable.netAccept = Context.accept;
+    server._io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+
+    const Outcome = union(enum) { server: anyerror!void, timeout: anyerror!void };
+    var results: [2]Outcome = undefined;
+    var select = std.Io.Select(Outcome).init(testing.io, &results);
+    defer select.cancelDiscard();
+    try select.concurrent(.server, Server.run, .{server});
+    try select.concurrent(.timeout, Context.timeout, .{});
+    switch (try select.await()) {
+        .server => |result| try testing.expectError(error.TestWorkerWaitFailed, result),
+        .timeout => |result| try result,
+    }
+    select.cancelDiscard();
+    server._connection_manager._workers.items[0].join();
+    try testing.expect(server._cron_thread == null);
+    const listener = server._listener.?.socket;
+    try testing.expectEqual(@as(c_int, -1), std.c.fcntl(listener.handle, std.posix.F.GETFD));
+    var errors: usize = 0;
+    for (logger.recordedEvents()) |event| {
+        if (event.kind != .err) continue;
+        errors += 1;
+        try testing.expectEqual(error.TestWorkerWaitFailed, event.source.?);
+        try testing.expect(event.has_trace);
+    }
+    try testing.expectEqual(1, errors);
+}

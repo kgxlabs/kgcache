@@ -5,6 +5,10 @@ const CapacityCalculator = @import("capacity.zig");
 const ClientState = @import("client_state.zig");
 const ClientRegistry = @import("client_registry.zig");
 
+pub fn unexpectedWorkerFailure(_: *anyopaque, worker_id: Manager.WorkerId, err: anyerror) void {
+    std.debug.panic("worker {d}: unexpected failure: {s}", .{ worker_id, @errorName(err) });
+}
+
 pub fn initLiveClient(registry: *ClientRegistry, id: u64) ClientState {
     return ClientState.init(.{ .live = .{
         .io = std.testing.io,

@@ -15,6 +15,8 @@ const ConnectionManager = @This();
 
 pub const SpawnWorkerFn = ClientWorker.SpawnWorkerFn;
 pub const LocalEndpointFn = ClientWorker.LocalEndpointFn;
+pub const WorkerId = ClientWorker.WorkerId;
+pub const FailureHandler = ClientWorker.FailureHandler;
 
 pub const CapacitySettings = struct {
     calculator: CapacityCalculator.Config,
@@ -49,6 +51,7 @@ pub const InitParams = struct {
     allocator: std.mem.Allocator,
     logger: logging.Logger,
     data_store: *store.Store,
+    failure_handler: FailureHandler,
     connection_buffer_size: usize,
 };
 
@@ -86,6 +89,7 @@ _budget: ?ServerBudget = null,
 _capacity_settings: ?CapacitySettings,
 _lock: Lock,
 _registry: ClientRegistry,
+_failure_handler: FailureHandler,
 _workers: std.ArrayList(*ClientWorker) = .empty,
 _worker_selector: WorkerSelector.LinearScan,
 _registry_released: bool = false,
@@ -109,6 +113,7 @@ pub fn init(config: InitConfig) ConnectionManager {
         ._connection_buffer_size = params.connection_buffer_size,
         ._lock = Lock.init(params.io),
         ._registry = ClientRegistry.init(params.io, params.allocator),
+        ._failure_handler = params.failure_handler,
         ._worker_selector = WorkerSelector.LinearScan.init(params.io, params.allocator),
         ._spawn_worker = options.spawn_worker,
         ._local_endpoint = options.local_endpoint,
@@ -251,6 +256,7 @@ fn createWorker(self: *ConnectionManager, worker_id: WorkerSelector.Interface.Wo
         .logger = self._logger,
         .store = self._store,
         .registry = &self._registry,
+        .failure_handler = self._failure_handler,
         .buffer_size = self._connection_buffer_size,
         .worker_id = worker_id,
         .capacity = settings.calculator,

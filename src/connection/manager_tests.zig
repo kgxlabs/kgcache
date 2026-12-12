@@ -14,6 +14,7 @@ fn init(allocator: std.mem.Allocator, io: std.Io, data_store: *store.Store) Conn
             .allocator = allocator,
             .logger = logging.NoopLogger.logger(),
             .data_store = data_store,
+            .failure_handler = .{ .context = data_store, .notify = connection_testing.unexpectedWorkerFailure },
             .connection_buffer_size = 1024,
         },
         .options = .{ .capacity_settings = connection_testing.managerSettings(1024) },
@@ -48,6 +49,66 @@ test "partial pool startup failure rolls back new workers and preserves the exis
 
 test "pool startup releases resources on every allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, startPool, .{});
+}
+
+test "failed registration wake signals supervision and drains the accepted connection" {
+    const Poller = @import("poller.zig");
+    const Recorder = struct {
+        mutex: std.Io.Mutex = .init,
+        worker_id: ?ClientWorker.WorkerId = null,
+        err: ?anyerror = null,
+
+        fn notify(context: *anyopaque, worker_id: ClientWorker.WorkerId, err: anyerror) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.worker_id = worker_id;
+            self.err = err;
+        }
+    };
+    const Spawner = struct {
+        var vtable: Poller.Interface.VTable = undefined;
+        var native_vtable: *const Poller.Interface.VTable = undefined;
+
+        fn spawn(worker: *ClientWorker) std.Thread.SpawnError!std.Thread {
+            native_vtable = worker._poller.vtable;
+            vtable = native_vtable.*;
+            vtable.wake = failWake;
+            worker._poller.vtable = &vtable;
+            return std.Thread.spawn(.{}, ClientWorker.threadMain, .{worker});
+        }
+
+        fn failWake(_: *anyopaque) !void {
+            return error.TestWakeFailed;
+        }
+    };
+    var mock = store.MockStore.init();
+    var data_store = mock.store();
+    var logger = logging.TestLogger.init();
+    var recorder: Recorder = .{};
+    var manager = init(testing.allocator, testing.io, &data_store);
+    defer manager.deinit() catch unreachable;
+    manager._logger = logger.logger();
+    manager._failure_handler = .{ .context = &recorder, .notify = Recorder.notify };
+    manager._spawn_worker = Spawner.spawn;
+    try manager.start(1);
+    const worker = manager._workers.items[0];
+    defer {
+        worker.requestStop() catch {};
+        worker.join();
+        worker._poller.vtable = Spawner.native_vtable;
+    }
+
+    const client = try connection_testing.connect(&manager);
+    defer client.close(testing.io);
+    worker.join();
+    try testing.expectEqual(error.TestWakeFailed, recorder.err.?);
+    try testing.expectEqual(worker.id(), recorder.worker_id.?);
+    try testing.expectEqual(0, worker._sessions.count());
+    try testing.expectEqual(0, manager._budget.?._connections_used);
+    try testing.expectEqual(0, manager._budget.?._buffer_bytes_used);
+    try testing.expectEqual(1, logger.recordedEvents().len);
+    try testing.expectEqual(error.TestWakeFailed, logger.recordedEvents()[0].source.?);
 }
 
 fn startPool(allocator: std.mem.Allocator) !void {
@@ -138,6 +199,7 @@ test "one worker serves another session during backpressure and joins on shutdow
         .allocator = testing.allocator,
         .logger = test_logger.logger(),
         .data_store = &data_store,
+        .failure_handler = .{ .context = &data_store, .notify = connection_testing.unexpectedWorkerFailure },
         .connection_buffer_size = 128,
     } });
     manager._capacity_settings = connection_testing.managerSettings(128);
