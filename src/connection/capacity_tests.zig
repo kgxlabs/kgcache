@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const Lock = @import("../lock.zig");
 const CapacityCalculator = @import("capacity.zig");
+const connection_testing = @import("testing.zig");
 
 const open_view: CapacityCalculator.AdmissionView = .{
     .accepting = true,
@@ -418,23 +419,9 @@ fn expectRecovery(capacity: *CapacityCalculator, closed: bool, min_closed_until_
     try testing.expectEqual(healthy_since, recovery.healthy_since_ns);
 }
 
-pub fn fixture() CapacityCalculator {
+fn fixture() CapacityCalculator {
     return .{
-        ._config = .{
-            .utilization_target = 0.8,
-            .occupancy_tau_ns = .fromMilliseconds(100),
-            .ready_target_ns = .fromMilliseconds(5),
-            .ready_peak_tau_ns = .fromMilliseconds(100),
-            .ready_close_limit_ns = .fromMilliseconds(20),
-            .ready_reopen_limit_ns = .fromMilliseconds(10),
-            .setup_wait_limit_ns = .fromMilliseconds(100),
-            .uninterrupted_work_limit_ns = .fromMilliseconds(20),
-            .setup_horizon_ns = .fromMilliseconds(100),
-            .initial_setup_cost_ns = .fromMilliseconds(1),
-            .setup_sample_weight = 0.1,
-            .min_closed_time_ns = .fromMilliseconds(100),
-            .recovery_window_ns = .fromMilliseconds(50),
-        },
+        ._config = connection_testing.capacityConfig(),
         ._lock = Lock.init(testing.io),
         ._state = .{
             .occupancy = .{ .base = 0, .since_ns = .zero, .phase = .processing },

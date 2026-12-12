@@ -10,7 +10,6 @@ const Lock = @import("../lock.zig");
 const socket_metadata = @import("socket_metadata.zig");
 const logging = @import("../logger.zig");
 const store = @import("../store.zig");
-const TestNetwork = @import("test_network.zig");
 
 const ConnectionManager = @This();
 
@@ -331,110 +330,4 @@ test "manager retains a worker when joined cleanup is rejected" {
     try testing.expectEqual(@as(usize, 1), manager._workers.items.len);
     try testing.expectEqual(worker, manager._workers.items[0]);
     try testing.expectEqual(@as(usize, 1), worker._sessions.count());
-}
-
-test "thread spawn failure consumes its ID and closes the stream once" {
-    const testing = std.testing;
-    const failSpawn = struct {
-        fn spawn(worker: *ClientWorker) std.Thread.SpawnError!std.Thread {
-            if (worker.context.id == 1) {
-                worker.context.setLibraryInfo(.lib_name, "failed-worker") catch return error.SystemResources;
-                worker.context.setLibraryInfo(.lib_ver, "V1") catch return error.SystemResources;
-                return error.ThreadQuotaExceeded;
-            }
-            return std.Thread.spawn(.{}, ClientWorker.threadMain, .{worker});
-        }
-    }.spawn;
-
-    var network = TestNetwork.init(testing.io, 1);
-    var mock = store.MockStore.init();
-    var data_store = mock.store();
-    var manager = ConnectionManager.init(.{ .with_runtime_config = .{
-        .params = .{
-            .io = network.io(),
-            .allocator = testing.allocator,
-            .logger = logging.NoopLogger.logger(),
-            .data_store = &data_store,
-            .connection_buffer_size = 1024,
-        },
-        .options = .{ .spawn_worker = failSpawn, .local_endpoint = TestNetwork.localEndpoint },
-    } });
-    errdefer manager.deinit() catch {};
-
-    try testing.expectError(error.ThreadQuotaExceeded, manager.start(TestNetwork.stream(1)));
-    try testing.expectEqual(1, network.close_calls.load(.acquire));
-    try testing.expectEqual(0, manager._workers.items.len);
-    var unpublished = try manager.snapshotLive(manager._io, testing.allocator);
-    defer unpublished.deinit();
-    try testing.expectEqual(0, unpublished.items.len);
-
-    try manager.start(TestNetwork.stream(2));
-    network.all_reads_started.waitUncancelable(testing.io);
-    try testing.expectEqual(@as(u64, 2), manager._workers.items[0].context.id);
-    try manager.deinit();
-    try testing.expectEqual(2, network.close_calls.load(.acquire));
-    try testing.expectEqual(1, network.shutdown_calls.load(.acquire));
-}
-
-test "ID exhaustion rejects registration without wrapping or closing twice" {
-    const testing = std.testing;
-    var network = TestNetwork.init(testing.io, 1);
-    var mock = store.MockStore.init();
-    var data_store = mock.store();
-    var manager = ConnectionManager.init(.{ .with_runtime_config = .{
-        .params = .{
-            .io = network.io(),
-            .allocator = testing.allocator,
-            .logger = logging.NoopLogger.logger(),
-            .data_store = &data_store,
-            .connection_buffer_size = 1024,
-        },
-        .options = .{ .local_endpoint = TestNetwork.localEndpoint },
-    } });
-    errdefer manager.deinit() catch {};
-    manager._next_connection_id = std.math.maxInt(i64);
-
-    try manager.start(TestNetwork.stream(1));
-    network.all_reads_started.waitUncancelable(testing.io);
-    const worker = manager._workers.items[0];
-    try testing.expectEqual(@as(u64, std.math.maxInt(i64)), worker.context.id);
-
-    for (2..4) |handle| {
-        try testing.expectError(error.ConnectionIdExhausted, manager.start(TestNetwork.stream(handle)));
-    }
-    try testing.expectEqual(@as(u64, std.math.maxInt(i64)) + 1, manager._next_connection_id);
-    try testing.expectEqual(1, manager._workers.items.len);
-    try testing.expect(manager._workers.items[0] == worker);
-    try testing.expectEqual(2, network.close_calls.load(.acquire));
-
-    try manager.deinit();
-    try testing.expectEqual(3, network.close_calls.load(.acquire));
-    try testing.expectEqual(1, network.shutdown_calls.load(.acquire));
-}
-
-test "worker and collection allocation failures close the consumed stream once" {
-    const testing = std.testing;
-    for (0..2) |fail_index| {
-        var network = TestNetwork.init(testing.io, 0);
-        var mock = store.MockStore.init();
-        var data_store = mock.store();
-        var failing_allocator = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
-        var manager = ConnectionManager.init(.{ .with_runtime_config = .{
-            .params = .{
-                .io = network.io(),
-                .allocator = failing_allocator.allocator(),
-                .logger = logging.NoopLogger.logger(),
-                .data_store = &data_store,
-                .connection_buffer_size = 1024,
-            },
-            .options = .{ .local_endpoint = TestNetwork.localEndpoint },
-        } });
-        errdefer manager.deinit() catch {};
-
-        try testing.expectError(error.OutOfMemory, manager.start(TestNetwork.stream(1)));
-        try testing.expectEqual(0, manager._workers.items.len);
-        try testing.expectEqual(1, network.close_calls.load(.acquire));
-        try manager.deinit();
-        try testing.expectEqual(1, network.close_calls.load(.acquire));
-    }
 }

@@ -61,11 +61,16 @@ the project test root when related tests live elsewhere.
 Test through replies, state changes, interfaces, and errors where practical.
 Do not make a production declaration public only to move a test.
 
-Put a component's fixture next to its tests. Use a nearby helper when inline
-and separate tests share it, as with
-[aof_test_helpers.zig](../../src/persistence/aof_test_helpers.zig). Use
-[src/tests/helpers.zig](../../src/tests/helpers.zig) for fixtures shared across
-component boundaries. Keep test-only imports with their callers.
+Keep helpers used by one test file private to that file. Put shared fixtures
+with the subsystem they model, even when tests in other subsystems use them.
+For example, [connection/testing.zig](../../src/connection/testing.zig) provides
+shared client setup and connection settings. Larger test doubles can stay in
+separate files, such as [test_network.zig](../../src/connection/test_network.zig).
+
+Use [src/tests/helpers.zig](../../src/tests/helpers.zig) for support that combines
+several subsystems. Extract helpers when callers need to share them, rather than
+creating one helper file per production file. Shared support must not import
+test suites. Keep test-only imports with their callers.
 
 Split production code around a responsibility and a useful interface. A large
 number of tests alone is not a reason to split it.

@@ -874,7 +874,7 @@ test "worker serves another session during backpressure and returns charges on s
     const testing = std.testing;
     const TestNetwork = @import("test_network.zig");
     const process_tests = @import("session_process_tests.zig");
-    const capacity_tests = @import("capacity_tests.zig");
+    const connection_testing = @import("testing.zig");
     const dbsize = "*1\r\n$6\r\nDBSIZE\r\n";
     var script: process_tests.Script = .{
         .reads = &.{ "*1\r\n$4\r\nPING\r\n" ++ dbsize, dbsize, "" },
@@ -897,7 +897,7 @@ test "worker serves another session during backpressure and returns charges on s
         .buffer_size = 64,
         .worker_id = 0,
         .local_endpoint = TestNetwork.localEndpoint,
-        .capacity = capacity_tests.fixture()._config,
+        .capacity = connection_testing.capacityConfig(),
         .transport = script.interface(),
         .admission = .{ .connection_limit = 2, .queue_limit = 2, .unfinished_setup_limit = 2, .buffer_limit_bytes = 256, .initial_buffer_bytes = 64 },
         .scheduling = .{ .setup_attempts_per_pass = 2, .process_calls_per_pass = 1, .session_processing_budget = .{

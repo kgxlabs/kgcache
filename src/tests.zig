@@ -51,6 +51,7 @@ test {
     const worker = @import("connection/worker.zig");
     _ = worker;
     _ = @import("connection/manager_tests.zig");
+    _ = @import("connection/client_registry_tests.zig");
     _ = @import("connection/admission.zig");
     _ = @import("connection/poller.zig");
     _ = @import("connection/poller_tests.zig");

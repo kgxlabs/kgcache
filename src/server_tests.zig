@@ -1,4 +1,5 @@
 const std = @import("std");
+const connection_testing = @import("connection/testing.zig");
 const storage = @import("storage.zig");
 const store = @import("store.zig");
 const object = @import("object.zig");
@@ -92,79 +93,6 @@ const BlockingStore = struct {
         const self: *BlockingStore = @ptrCast(@alignCast(ptr));
         self.deinit_called.store(true, .release);
         self.inner.deinit();
-    }
-};
-
-const BlockingCommandIo = struct {
-    base_io: std.Io,
-    request_sent: std.atomic.Value(bool) = .init(false),
-    shutdown_calls: std.atomic.Value(usize) = .init(0),
-    close_calls: std.atomic.Value(usize) = .init(0),
-    shutdown_called: std.Io.Event = .unset,
-    vtable: std.Io.VTable = undefined,
-
-    const request = "*1\r\n$6\r\nDBSIZE\r\n";
-
-    fn io(self: *BlockingCommandIo) std.Io {
-        self.vtable = self.base_io.vtable.*;
-        self.vtable.netRead = netRead;
-        self.vtable.netWrite = netWrite;
-        self.vtable.netClose = netClose;
-        self.vtable.netShutdown = netShutdown;
-        self.vtable.now = now;
-        return .{ .userdata = self, .vtable = &self.vtable };
-    }
-
-    fn stream() std.Io.net.Stream {
-        return .{ .socket = .{ .handle = 1, .address = .{ .ip4 = .loopback(40000) } } };
-    }
-
-    fn localEndpoint(_: std.Io, _: std.Io.net.Socket.Handle) anyerror!std.Io.net.IpAddress {
-        return .{ .ip4 = .loopback(6379) };
-    }
-
-    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        return self.base_io.vtable.now(self.base_io.userdata, clock);
-    }
-
-    fn netRead(
-        userdata: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        data: [][]u8,
-    ) std.Io.net.Stream.Reader.Error!usize {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        if (self.request_sent.swap(true, .acq_rel)) return 0;
-        @memcpy(data[0][0..request.len], request);
-        return request.len;
-    }
-
-    fn netWrite(
-        _: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        header: []const u8,
-        data: []const []const u8,
-        splat: usize,
-    ) std.Io.net.Stream.Writer.Error!usize {
-        var bytes_written = header.len;
-        for (data[0 .. data.len - 1]) |part| bytes_written += part.len;
-        if (splat > 0) bytes_written += data[data.len - 1].len * splat;
-        return bytes_written;
-    }
-
-    fn netShutdown(
-        userdata: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        _: std.Io.net.ShutdownHow,
-    ) std.Io.net.ShutdownError!void {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        _ = self.shutdown_calls.fetchAdd(1, .acq_rel);
-        self.shutdown_called.set(self.base_io);
-    }
-
-    fn netClose(userdata: ?*anyopaque, handles: []const std.Io.net.Socket.Handle) void {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        _ = self.close_calls.fetchAdd(handles.len, .acq_rel);
     }
 };
 
@@ -325,11 +253,13 @@ test "server destroy keeps Store alive until a connection command finishes" {
     server._store = blocking_store.interface();
     defer blocking_store.release_command.set(testing.io);
 
-    var connection_io: BlockingCommandIo = .{ .base_io = testing.io };
-    server._connection_manager._io = connection_io.io();
-    server._connection_manager._local_endpoint = BlockingCommandIo.localEndpoint;
-    try server._connection_manager.start(BlockingCommandIo.stream());
-    blocking_store.command_entered.waitUncancelable(testing.io);
+    server._connection_manager._capacity_settings = connection_testing.managerSettings(server._connection_manager._connection_buffer_size);
+    try server._connection_manager.start(1);
+    const worker = server._connection_manager._workers.items[0];
+    const client = try connection_testing.connect(&server._connection_manager);
+    defer client.close(testing.io);
+    try connection_testing.send(client, "*1\r\n$6\r\nDBSIZE\r\n");
+    try blocking_store.command_entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
 
     const DestroyContext = struct {
         server: *Server,
@@ -344,17 +274,24 @@ test "server destroy keeps Store alive until a connection command finishes" {
     var destroy_context: DestroyContext = .{ .server = server };
     const destroy_thread = try std.Thread.spawn(.{}, DestroyContext.run, .{&destroy_context});
 
-    connection_io.shutdown_called.waitUncancelable(testing.io);
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(3));
+    var stop_observed = false;
+    while (std.Io.Clock.awake.now(testing.io).nanoseconds < deadline.nanoseconds) {
+        if (worker._admission.lifecycle() == .stopping) {
+            stop_observed = true;
+            break;
+        }
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch break;
+    }
     const store_was_alive_during_command = !blocking_store.deinit_called.load(.acquire);
     blocking_store.release_command.set(testing.io);
     destroy_thread.join();
     server_destroyed = true;
 
+    try testing.expect(stop_observed);
     try testing.expect(store_was_alive_during_command);
     try testing.expect(blocking_store.deinit_called.load(.acquire));
     try testing.expectEqual(null, destroy_context.result);
-    try testing.expectEqual(1, connection_io.shutdown_calls.load(.acquire));
-    try testing.expectEqual(1, connection_io.close_calls.load(.acquire));
 }
 
 fn writeKgcSnapshotWithFooBar(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
@@ -786,6 +723,7 @@ test "server without hooks binds, starts cron, and cleans up after accept failur
     };
     const server = try Server.create(testing.io, testing.allocator, .{ .port = 0 }, logging.NoopLogger.logger(), .{});
     defer server.destroy(.cleanup) catch unreachable;
+    server._connection_manager._capacity_settings = connection_testing.managerSettings(server._connection_manager._connection_buffer_size);
     var accept: Accept = .{ .server = server };
     Accept.active = &accept;
     var vtable = testing.io.vtable.*;

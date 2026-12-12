@@ -4,18 +4,19 @@ const commander = @import("../commander.zig");
 const connection = @import("../connection.zig");
 const protocol = @import("../protocol.zig");
 const MockStore = @import("../store/mock_store.zig");
-const TestClient = @import("../connection/test_client.zig");
+const connection_testing = @import("../connection/testing.zig");
+const ClientRegistry = @import("../connection/client_registry.zig");
 const testing = std.testing;
 
 test "HELLO reports the caller's metadata in the current protocol" {
     const id: u64 = std.math.maxInt(i64);
-    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    var registry = ClientRegistry.init(testing.io, testing.allocator);
     defer registry.deinit();
     var mock = MockStore.init();
     var data_store = mock.store();
     for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |selected| {
         for ([_][]const u8{ "HELLO", "hello", "hElLo" }) |name| {
-            var state = TestClient.init(&registry, id);
+            var state = connection_testing.initLiveClient(&registry, id);
             defer state.deinit();
             state.selectDb(7);
             state.selectResp(selected);
@@ -37,9 +38,9 @@ test "HELLO reports the caller's metadata in the current protocol" {
 
 test "HELLO switches repeatedly and versionless requests keep the selected handle" {
     const id: u64 = 42;
-    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    var registry = ClientRegistry.init(testing.io, testing.allocator);
     defer registry.deinit();
-    var state = TestClient.init(&registry, id);
+    var state = connection_testing.initLiveClient(&registry, id);
     defer state.deinit();
     state.selectDb(7);
     var mock = MockStore.init();
@@ -80,9 +81,9 @@ test "HELLO metadata allocation failures release owners and preserve the prior h
 
 fn metadataAllocation(allocator: std.mem.Allocator, current: protocol.Resp, arguments: []const []const u8, selected: protocol.Resp) !void {
     const id: u64 = 42;
-    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    var registry = ClientRegistry.init(testing.io, testing.allocator);
     defer registry.deinit();
-    var state = TestClient.init(&registry, id);
+    var state = connection_testing.initLiveClient(&registry, id);
     defer state.deinit();
     state.selectDb(2);
     state.selectResp(current);
@@ -108,7 +109,7 @@ fn metadataAllocation(allocator: std.mem.Allocator, current: protocol.Resp, argu
 
 test "invalid HELLO requests preserve state and are rejected before metadata allocation" {
     const id: u64 = 42;
-    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    var registry = ClientRegistry.init(testing.io, testing.allocator);
     defer registry.deinit();
     var mock = MockStore.init();
     var data_store = mock.store();
@@ -132,7 +133,7 @@ test "invalid HELLO requests preserve state and are rejected before metadata all
     };
     for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |current| {
         for (cases) |case| {
-            var state = TestClient.init(&registry, id);
+            var state = connection_testing.initLiveClient(&registry, id);
             defer state.deinit();
             state.selectDb(2);
             state.selectResp(current);

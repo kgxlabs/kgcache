@@ -23,14 +23,15 @@ test "command handlers receive their client's state and connection identity" {
 
         const vtable: Commander.VTable = .{ .execute = execute, .deinit = deinit };
     };
-    const TestClient = @import("connection/test_client.zig");
-    var registry = TestClient.Registry.init(testing.io, testing.allocator);
+    const connection_testing = @import("connection/testing.zig");
+    const ClientRegistry = @import("connection/client_registry.zig");
+    var registry = ClientRegistry.init(testing.io, testing.allocator);
     defer registry.deinit();
     var mock = MockStore.init();
     var data_store = mock.store();
 
     for ([_]u64{ 1, 2 }) |id| {
-        var state = TestClient.init(&registry, id);
+        var state = connection_testing.initLiveClient(&registry, id);
         defer state.deinit();
         var implementation: IdentityCommand = .{ .expected_state = &state };
         const command: Commander = .{ .ptr = &implementation, .vtable = &IdentityCommand.vtable };

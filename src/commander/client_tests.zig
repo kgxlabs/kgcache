@@ -5,12 +5,13 @@ const protocol = @import("../protocol.zig");
 const MockStore = @import("../store/mock_store.zig");
 const testing = std.testing;
 
-const TestClient = @import("../connection/test_client.zig");
+const connection_testing = @import("../connection/testing.zig");
+const ClientRegistry = @import("../connection/client_registry.zig");
 const TestNetwork = @import("../connection/test_network.zig");
 const store = @import("../store.zig");
 
 const Fixture = struct {
-    registry: TestClient.Registry,
+    registry: ClientRegistry,
     network: TestNetwork,
     clients: [3]connection.ClientState = undefined,
     count: usize = 0,
@@ -19,7 +20,7 @@ const Fixture = struct {
         var network = TestNetwork.init(testing.io, 0);
         network.registration_time = .fromNanoseconds(130_999_999_999);
         return .{
-            .registry = TestClient.Registry.init(testing.io, testing.allocator),
+            .registry = ClientRegistry.init(testing.io, testing.allocator),
             .network = network,
         };
     }
@@ -33,7 +34,7 @@ const Fixture = struct {
     }
 
     fn state(self: *Fixture, id: u64) !connection.ClientState {
-        var client = TestClient.init(&self.registry, id);
+        var client = connection_testing.initLiveClient(&self.registry, id);
         errdefer client.deinit();
         client.selectDb(7);
         client.selectResp(protocol.Resp3.resp());
