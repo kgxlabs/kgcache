@@ -34,17 +34,19 @@ service when recording a stop result for recovery or backup work.
 
 ## What a clean stop saves
 
-The server stops accepting connections and stops cron. It closes client
-sockets to wake blocked reads and writes, then joins the client workers.
+The server stops accepting connections and stops cron. It wakes the workers
+through their pollers. Each worker closes its connections before it exits.
+The server joins all workers before it starts the persistence drain.
 It waits for tracked snapshot and rewrite children before releasing their data.
 
-With AOF off and `shutdown-save yes`, it saves remaining dirty snapshot data.
-It skips a new save if an existing successful save covered all changes.
-A required final snapshot failure makes shutdown fail; it is not retried.
+| Persistence settings | Action after existing children finish |
+| --- | --- |
+| AOF off, `shutdown-save yes` | Save a final snapshot if dirty changes remain. If an earlier save covered them all, skip the final save. A required save failure makes shutdown fail. |
+| AOF off, `shutdown-save no` | Skip the final snapshot. Recovery uses the last snapshot on disk, if one exists. |
+| AOF on | Settle rewrite state and flush the journal. The `always` and `everysec` policies also request a final fsync. With `no`, the OS controls sync. |
 
-With AOF on, it settles rewrite state before its final flush. `always` and
-`everysec` also fsync the file. `no` does not request a final fsync. See
-[Persistence](persistence.md) for the limits of each mode.
+See the [shutdown diagram](../contribute/persistence.md#shutdown-order) for
+the order of these steps and [persistence](persistence.md) for durability limits.
 
 ## Set the child wait budget
 

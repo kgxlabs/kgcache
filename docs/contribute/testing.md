@@ -16,8 +16,26 @@ zig build test-integration
 ```
 
 Unit tests cover in-process behavior. Process tests start an executable and
-check real TCP replies, files, exits, and restarts. Both must pass before the
-required client jobs run.
+check real TCP replies, files, exits, and restarts. Run on the affected OS
+when changing a poller. A native macOS run exercises kqueue, and a native
+Linux run exercises epoll.
+
+```mermaid
+flowchart TD
+    Linux["Linux: Zig unit and process tests"] --> Gate{"Both passed?"}
+    Mac["macOS: Zig unit and process tests"] --> Gate
+    Gate -->|Yes| GoNode["Run every pinned Go and Node profile on both platforms"]
+    Gate -->|No| Fail["Skip clients and fail the required check"]
+    GoNode --> Result["Require all profiles to pass on both platforms"]
+```
+
+The final check is named **Unit and process integration tests**. If it fails,
+open the failing OS or client-profile job. Process failure artifacts include
+the OS in the name. Client failure artifacts include both the profile and OS.
+To reproduce a single profile on that OS, use a command such as
+`make test-go CLIENT_PROFILE=go-redis-v9.22.0` from the repository root.
+The [weekly run](../../.github/workflows/weekly-client-compatibility.yml)
+uses the same workflow.
 
 | Layer | Command or guide | Main purpose |
 | --- | --- | --- |

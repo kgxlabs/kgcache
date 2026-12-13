@@ -2,21 +2,28 @@
 
 [Docs](../README.md) / [Contribute](README.md) / Architecture
 
-Start here before changing command execution, reply ownership, or connection
-lifecycle. The current server uses one joinable worker thread per connection
-and shared, transaction-protected storage.
+The `threads` setting chooses how many connection workers the server starts
+(four by default). Each worker has one thread and serves many sessions. A
+connection stays on the same worker until it closes. Workers share the Store.
 
 ## Request and reply flow
 
+Follow a `GET` for an existing key. Another client can replace the key as
+soon as the read transaction ends. The first client still gets the value that
+its command read.
+
 ```mermaid
-flowchart LR
-    TCP[Socket input] --> Decode[Request decoder]
-    Decode --> Frame[CommandFrame]
-    Frame --> Dispatch[Registry and handler]
-    Dispatch --> Store[Store and storage]
-    Dispatch --> Reply[Owned result and semantic Reply]
-    Reply --> Encode[Selected RESP encoder]
-    Encode --> Output[Socket write and flush]
+sequenceDiagram
+    participant C as Client
+    participant S as Session on its worker
+    participant D as Store
+    C->>S: GET fruit
+    S->>S: Decode the frame and dispatch GET
+    S->>D: Read fruit in a transaction
+    D-->>S: Return an owned copy and release the lock
+    S->>S: Encode into the session reply buffer
+    S->>S: Release the result, command and frame
+    S-->>C: Write the buffered reply as the socket allows
 ```
 
 The [request decoder](../../src/protocol/request_decoder.zig) accepts nonempty,
@@ -42,20 +49,16 @@ those four prefix bytes.
 
 ## Keep reply data alive
 
-A Store read copies storage-backed data while its transaction is still locked.
-The command result owns that copy through encoding and writer flush. Only then
-does `Result.deinit` release it. Another client can change the stored key while
-the first reply waits for its reader.
+| Owner | When its data can be released |
+| --- | --- |
+| Decoded frame | The name and arguments borrow the session input buffer. After execution and encoding, the session frees the argument table and can reuse the consumed input. |
+| Command result | The result owns any copied store value through encoding. The session measures the encoded length, reserves that many bytes, and encodes into its own buffer. |
+| Session reply buffer | The session tracks how many bytes the socket accepted. A short write advances that offset. The buffer stays live until all bytes are sent or the session closes. |
 
-Cleanup order matters:
-
-1. Finish or abandon the reply output.
-2. Release the result and command owners.
-3. Free the frame's argument table.
-4. Reuse or release input bytes.
-
-Encoding holds no storage lock. Validate the complete reply before writing any
-bytes so a rejected length cannot leave partial protocol output.
+A session stages one reply at a time. An encoded reply over 1 MiB, or a failed
+reply-buffer reservation, closes that session before any bytes of the reply
+reach the socket. A mutation may already have run. See the
+[wire behavior](../reference/protocol.md#transport-behavior).
 
 A conditional mutation returns `MutationResult(T)`. Its outcome is `applied`
 or `not_applied`; its value can still contain requested data. SET uses that
@@ -67,19 +70,46 @@ value for GET semantics even when a condition rejects the write. DEL uses a
 | Owner | Lifetime and responsibility |
 | --- | --- |
 | [Server](../../src/server.zig) | Listener, shared object graph, and shutdown sequence |
-| [ConnectionManager](../../src/connection/manager.zig) | Registration, worker handles, completion, joining, and reaping |
-| [Connection](../../src/connection/session.zig) | One request loop borrowing Store, Logger, and stream |
-| Worker | Close its stream exactly once when the session ends |
+| [ConnectionManager](../../src/connection/manager.zig) | Owns the worker pool, shared connection and buffer budget, and live client registry |
+| [ClientWorker](../../src/connection/worker.zig) | Owns its poller and ready queue. Sets up sessions and closes their streams. |
+| [ClientSession](../../src/connection/session.zig) | Holds one connection's input buffer, pending reply, database selection, and protocol mode |
 
-The manager reaps completed workers in bounded runtime passes. It joins every
-remaining worker at shutdown. Storage backends own copied keys and string values
-behind mutex-backed transactions. This design keeps lifecycle explicit, while
-many connections can consume many threads or contend on storage locks.
+On accept, the manager reserves one connection slot and the initial input
+buffer. It tries eligible workers in order of increasing load, using worker
+busy time, ready-queue delay, and pending setup work. When scores tie, the
+starting worker rotates. Each worker rechecks its capacity before taking
+ownership. If none can take the socket, the manager releases the reservation.
+On a capacity refusal it makes one attempt to send a RESP error, then closes
+the socket.
+See the [connection limits and refusal replies](../reference/configuration.md#network-and-databases).
 
-CLIENT INFO/LIST copy owned report snapshots. They release collection and
-report locks before sorting, formatting, or socket output. Each row is coherent
-at its capture time; LIST is not one global snapshot. Slow report readers do
-not retain the connection collection lock.
+### How a worker shares its thread
+
+The worker registers the new socket with epoll on Linux or kqueue on macOS
+and publishes the session in the live client registry. Its ready queue holds
+sessions that can make progress now. A **turn** is one call to process a
+session from the head of that queue.
+
+```mermaid
+flowchart TD
+    Poll["Poller reports socket readiness"] --> Queue["Queue the session or merge its ready events"]
+    Queue --> Turn["Read, execute or write within one turn"]
+    Turn -->|Budget used, work remains| Queue
+    Turn -->|Read or write would block| Wait["Watch for that socket event"]
+    Wait --> Poll
+    Turn -->|EOF or terminal failure| Close["Unregister session, close socket, release reservations"]
+```
+
+Each pass limits both new session setups and ready turns. Each turn has
+separate command, read-byte, and write-byte budgets. The worker checks time
+between operations, so an expensive command can run past the turn's time
+budget. For example, a 512 KiB reply takes several turns with the default
+64 KiB write budget, even when the socket stays writable. See the
+[scheduling defaults](../reference/configuration.md#network-and-databases).
+
+CLIENT INFO snapshots the caller's state. CLIENT LIST copies one row per live
+session under the registry lock. Each row reflects its own capture time. The
+command releases the locks before it sorts and formats the rows.
 
 ## Application startup and hooks
 
@@ -93,12 +123,24 @@ The controlled test entry calls the same application function. Both entries
 import the same application module and effective version input. See the
 [process harness](../../tests/integration/harness/README.md) for test adapters.
 
-`Options.configure_server` runs once after `Server.create` succeeds, before
-supervision starts. It can install caller-owned dependencies. The application
-keeps ownership of Server. If setup fails, it skips readiness, calls
-`destroy(.cleanup)` once, and returns the setup source error ahead of any
-cleanup error. Version and health modes return before Server creation, setup,
-or lifecycle callbacks.
+In server mode, a bound port alone is too early to announce readiness.
+Supervisors and process fixtures can use the readiness pipe to learn the
+bound address after every configured worker is running.
+
+```mermaid
+flowchart TD
+    Create["Load data, then run optional configure_server"] --> Start["Bind listener, start cron, then start workers"]
+    Start -->|All workers running| Ready["Call ready hook, then write ready pipe if configured"]
+    Ready -->|Success| Accept["Start accepting connections"]
+    Start -->|Startup error| Cleanup["Clean up before first accept"]
+    Ready -->|Hook or pipe error| Cleanup
+```
+
+`Options.configure_server` can install caller-owned dependencies. If setup
+fails, the application skips readiness, calls `destroy(.cleanup)` once, and
+returns the setup error ahead of any cleanup error. A worker startup failure
+rolls back the workers started in that attempt. Version and health modes
+return before Server creation.
 
 Each Server copies an optional [LifecycleHooks](../../src/lifecycle.zig) value
 from its creation options. It borrows the context at a stable address. Keep
@@ -107,12 +149,11 @@ functions. Compose several actions inside a caller-owned adapter when needed.
 
 | Callback | Phase and result |
 | --- | --- |
-| `on_ready` | After bind and cron startup, before accepting clients. Receives the actual listener address, including an OS-selected port. Its source error fails `run`. |
-| `on_persistence_draining` | Once per destroy attempt, after cron and workers join, before the first persistence drain. Returns void. See [shutdown order](persistence.md#shutdown-order). |
+| `on_ready` | Runs after the listener binds and cron and all workers have started. Receives the bound address, including an OS-selected port, before the first accept. Its source error fails `run`. |
+| `on_persistence_draining` | Runs once when destroy reaches the persistence phase, after cron and the workers join. Returns void. See [shutdown order](persistence.md#shutdown-order). |
 
-The application calls the caller's ready hook before writing to its readiness
-pipe. A caller error prevents that write. A pipe-write error also fails startup.
-Both paths stop cron, close the listener, and reach normal application cleanup.
+If the ready hook fails, the application skips the pipe write. A hook or
+pipe-write failure stops cron, closes the listener, and triggers cleanup.
 `ReadyPipe` owns the adopted ready descriptor. It closes it after a write
 attempt, including failure. Application cleanup closes it if notification was
 skipped.
@@ -145,16 +186,15 @@ The application supervises `Server.run` and a signal waiter with `std.Io.Select`
 The signal handler records SIGINT or SIGTERM and wakes the waiter. Normal
 application code cancels and waits for the server.
 
-The server stops accepting and stops cron, wakes client socket reads and writes,
-and joins workers. Sessions finish releasing borrowed and owned request state
-before their streams close. Persistence children are then reaped and accounted
-for while backends and the borrowed logger remain alive.
+A fatal worker error also wakes server supervision and cancels the accept loop.
+In both cases, the manager closes worker admission and wakes the pollers.
+Workers close queued and active connections and return their reservations.
+The server joins the workers before it drains persistence children. A command
+already in progress could have started one of those children.
 
-Only after persistence is settled can the server close the journal and release
-Store, Storage, and allocator-owned state. A runtime failure reaches the same
-cleanup boundary. A requested signal is normal control flow; cleanup failure
-still changes the process result. The detailed rules are in
-[persistence lifecycle](persistence.md) and [error reporting](errors.md).
+A clean signal stop can trigger a final snapshot. A runtime failure or a
+cleanup error produces a nonzero exit. Follow the
+[shutdown diagram](persistence.md#shutdown-order) for the persistence decisions.
 
 ## Find the relevant source
 
@@ -171,6 +211,5 @@ still changes the process result. The detailed rules are in
 | Snapshot codecs | [codec/](../../src/codec) |
 | Unit discovery | [tests.zig](../../src/tests.zig) |
 
-The server owns cache behavior and persistence. Future kgx platform integration
-and a fixed event-worker design are separate work, not current capabilities.
-The worker proposal is tracked in [#123](https://github.com/kgxlabs/kgcache/issues/123).
+The server owns cache behavior and persistence. Integration with the kgx
+platform is separate work.

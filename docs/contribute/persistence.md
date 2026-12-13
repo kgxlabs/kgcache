@@ -59,40 +59,41 @@ releasing a claim that guards publication or accounting.
 
 ## Shutdown order
 
-1. Stop the accept loop and cron.
-2. Shut down client sockets and join all workers. A finishing worker can still
-   have started persistence, so inspect children after joining.
-3. Create the shared drain context, then call `on_persistence_draining` if set.
-4. Drain tracked snapshot and rewrite children with backends and Logger alive.
-5. Settle a completed rewrite or snapshot, including rollback on failure.
-6. With AOF off, start a required final snapshot if dirty state and policy need
-   one and budget remains. Use the same context and deadline.
-7. Finish the journal's final flush and applicable sync after rewrite state is
-   settled, then close resources that no child or pending completion needs.
-8. Report the first shutdown error after remaining safe cleanup.
+The last command on a worker can start a persistence child. Stop accepting,
+stop cron, then wake and join the workers before inspecting child state. If
+the manager still owns worker resources after a cleanup error, destroy returns
+at that point. An error reported after the manager has closed is saved while
+persistence cleanup continues.
 
-The [drain hook](../../src/lifecycle.zig) runs once per destroy attempt, including
-an empty initial drain. It still runs if worker cleanup returned an error.
-Server, backends, storage, and Logger remain alive, and no persistence lock is
-held during the callback. Its void return cannot change cleanup or replace
-child result handling. A final snapshot's second drain adds no notification.
+```mermaid
+flowchart TD
+    Hook["After worker cleanup, start grace clock and call optional hook"] --> Drain["Drain tracked children and settle their results"]
+    Drain -->|Unresolved| Retain["Keep needed resources and return an error"]
+    Drain -->|Settled, final save due| Save["Try final snapshot and drain it on the same deadline"]
+    Drain -->|Settled, no final save| Close["Finish journal if enabled and release storage"]
+    Save -->|Unresolved| Retain
+    Save -->|Settled or start failed| Close
+```
 
-This hook marks a phase. It does not prove that a child exists, was reaped, or
-published a file. Observe those child or file operations separately.
+**A final snapshot is due** on a clean signal stop with AOF off,
+`shutdown-save yes`, and dirty data still present after the first drain.
+The save must start within the remaining budget. Shutdown makes one attempt.
+A failed start or save makes shutdown fail. With AOF enabled, teardown
+settles the rewrite before the final journal flush and any required sync.
+Cleanup returns the first error after releasing the resources it can safely free.
 
-The drain context starts one monotonic `persistence-shutdown-grace-ms` budget
-after worker joining and before the hook. Callback time uses that budget.
-The default is 10000 ms. Repeated drain calls and a final snapshot do not restart
-it. Zero skips graceful waiting; completed children are still collected before
-termination.
+**The grace clock starts after worker shutdown.** The drain hook runs once
+even if there are no children. Its time counts against the same monotonic
+deadline as both drains. The server keeps the backends, storage, and logger
+alive and holds no persistence lock during the callback. To confirm that a
+child published a file, inspect its result or the file itself.
 
-At expiry, remaining children receive SIGKILL. A further 1000 ms permits reaping.
-If a child remains unresolved, report an error and retain its resources.
-Do not close a backend or release storage while child ownership is uncertain.
-
-This deadline bounds polling. It does not bound worker draining, filesystem
-calls, or every cleanup path. A forced outer stop can still interrupt data
-publication. Shutdown does not retry a failed final save.
+`persistence-shutdown-grace-ms` defaults to 10000 ms. At zero, the server
+still collects completed children. When grace expires, it sends SIGKILL to
+remaining children and allows another 1000 ms to reap them. The deadline
+bounds child polling. Worker shutdown and filesystem calls can take longer.
+Allow for both when setting a supervisor's stop timeout. See
+[operator shutdown settings](../operate/shutdown.md#set-the-child-wait-budget).
 
 ## Report child results
 

@@ -1,5 +1,4 @@
 const std = @import("std");
-const ConnectionContext = @import("context.zig");
 const ClientWorker = @import("worker.zig");
 const ClientRegistry = @import("client_registry.zig");
 const WorkerSelector = @import("worker_selector.zig");
@@ -322,11 +321,6 @@ fn nextConnectionId(self: *ConnectionManager) error{ConnectionIdExhausted}!Clien
     return current_id;
 }
 
-// CLIENT snapshot migration is separate from capacity admission wiring.
-pub fn snapshotLive(_: *ConnectionManager, _: std.Io, _: std.mem.Allocator) ConnectionContext.Error!ConnectionContext.LiveSnapshots {
-    @panic("ConnectionManager.snapshotLive is not implemented");
-}
-
 test "manager retains a worker when joined cleanup is rejected" {
     const testing = std.testing;
     const ClientSession = @import("session.zig");
@@ -350,4 +344,5 @@ test "manager retains a worker when joined cleanup is rejected" {
     try testing.expectEqual(@as(usize, 1), manager._workers.items.len);
     try testing.expectEqual(worker, manager._workers.items[0]);
     try testing.expectEqual(@as(usize, 1), worker._sessions.count());
+    try testing.expectEqual(&session, worker._sessions.get(1).?);
 }

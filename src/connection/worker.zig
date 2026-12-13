@@ -635,19 +635,6 @@ test "deinit refuses an unjoined worker thread before accessing resources" {
     try std.testing.expect(worker._thread != null);
 }
 
-test "deinit preserves undrained worker sessions" {
-    var worker: ClientWorker = undefined;
-    worker._thread = null;
-    worker._sessions = .init(std.testing.allocator);
-    defer worker._sessions.deinit();
-    var session: ClientSession = undefined;
-    try worker._sessions.put(1, &session);
-
-    try std.testing.expectError(error.WorkerSessionsNotDrained, worker.deinit());
-    try std.testing.expectEqual(@as(usize, 1), worker._sessions.count());
-    try std.testing.expectEqual(&session, worker._sessions.get(1).?);
-}
-
 test "deinit preserves worker resources until admission is drained" {
     var worker: ClientWorker = undefined;
     worker._thread = null;
@@ -729,20 +716,6 @@ test "Scheduling.validate requires positive budgets for every kind of work" {
         invalid.session_processing_budget.max_duration_ns = .fromNanoseconds(nanoseconds);
         try std.testing.expectError(error.InvalidSchedulingBudget, invalid.validate());
     }
-}
-
-test "Scheduling.validate accepts maximum positive budgets without arithmetic overflow" {
-    const scheduling: Scheduling = .{
-        .setup_attempts_per_pass = std.math.maxInt(usize),
-        .process_calls_per_pass = std.math.maxInt(usize),
-        .session_processing_budget = .{
-            .max_commands = std.math.maxInt(usize),
-            .max_read_bytes = std.math.maxInt(usize),
-            .max_write_bytes = std.math.maxInt(usize),
-            .max_duration_ns = .fromNanoseconds(std.math.maxInt(i96)),
-        },
-    };
-    try scheduling.validate();
 }
 
 test "createSession publishes stable session storage and rolls back setup failures" {

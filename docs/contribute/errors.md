@@ -12,6 +12,7 @@ layer. A catch should recover, clean up, or pass that source onward.
 | --- | --- |
 | Application | Invalid startup input, server creation, dependency setup, runtime, and shutdown failures; process exit is nonzero |
 | Connection | Expected command errors as RESP replies; internal and unexpected transport failures once |
+| Worker | A fatal event-loop failure wakes server supervision, which stops the accept loop and shuts down the workers. |
 | Cron | A failed automatic attempt, followed by a later retry when supported |
 | Parent persistence handling | Failed children, wait failures, and completion failures |
 | Shutdown | The first shutdown error after all remaining safe cleanup |
@@ -28,15 +29,17 @@ The main sources are [application.zig](../../src/application.zig),
 
 ## Check whether output has started
 
-The connection can send a generic internal-error reply only while output is
-safe. Reply validation checks the complete reply before encoding starts,
-including nested lengths. A validation failure can therefore still produce an
-error reply.
+An unexpected command error can produce a final internal-error reply. The
+session measures and encodes the whole reply before it starts socket output.
+If staging fails, the worker closes the session.
 
-A socket write or flush can fail after a prefix reached the peer. That failure
-ends the session. It adds no error bytes to the partial reply and executes no
-later command. The session releases its reply, command, frame, and input owners
-on every exit. Earlier successful writes remain applied.
+A socket write can fail after a prefix reaches the peer. The worker closes
+that connection and discards the unsent bytes and later commands. Earlier
+mutations remain applied.
+
+The [pipeline example](../develop/pipelining.md#when-a-reader-falls-behind)
+shows the recoverable case. A full socket buffer makes the worker wait for
+write readiness on that connection and serve other sessions in the meantime.
 
 ## Separate mutation from durability
 
