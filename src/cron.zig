@@ -95,10 +95,24 @@ fn reportRefusalsIfDue(
     next_summary: *std.Io.Timestamp,
 ) void {
     if (now.nanoseconds < next_summary.nanoseconds) return;
+
     next_summary.* = now.addDuration(refusal_summary_interval);
-    // TODO: Take the counters here when the summary warning is implemented.
-    _ = logger;
-    _ = counters;
+
+    const counts = counters.take();
+    const max_clients = counts.get(.max_clients);
+    const buffer_limit = counts.get(.buffer_limit);
+    const no_worker_capacity = counts.get(.no_worker_capacity);
+
+    if (max_clients == 0 and buffer_limit == 0 and no_worker_capacity == 0) return;
+
+    var buffer: [160]u8 = undefined;
+    const message = std.fmt.bufPrint(
+        &buffer,
+        "cron: connection refusals max_clients={d} buffer_limit={d} no_worker_capacity={d}",
+        .{ max_clients, buffer_limit, no_worker_capacity },
+    ) catch unreachable;
+
+    logger.warn(message);
 }
 
 /// Must be called while holding a PersistenceState session so another save
@@ -355,6 +369,39 @@ const FinishRewriteJournal = struct {
     fn reconcile(_: *anyopaque, _: std.Io, _: std.mem.Allocator, _: std.Io.Dir, _: []const u8, _: ?persistence.AofManifest.Manifest) anyerror!void {}
     fn deinit(_: *anyopaque) anyerror!void {}
 };
+
+test "cron warns once per nonempty refusal interval with counts by reason" {
+    const testing = std.testing;
+    var logger = logging.TestLogger.init();
+    var counters: ConnectionManager.RefusalCounters = .{};
+    const start = std.Io.Timestamp.zero;
+    var next_summary = start.addDuration(.fromSeconds(60));
+
+    counters.record(.max_clients);
+    counters.record(.buffer_limit);
+    counters.record(.no_worker_capacity);
+    counters.record(.buffer_limit);
+    reportRefusalsIfDue(logger.logger(), &counters, start.addDuration(.fromSeconds(59)), &next_summary);
+    try testing.expectEqual(0, logger.recordedEvents().len);
+
+    reportRefusalsIfDue(logger.logger(), &counters, start.addDuration(.fromSeconds(60)), &next_summary);
+    try testing.expectEqual(1, logger.recordedEvents().len);
+    const first = logger.recordedEvents()[0];
+    try testing.expectEqual(logging.Logger.Level.warn, first.level.?);
+    try testing.expectEqualStrings("cron: connection refusals max_clients=1 buffer_limit=2 no_worker_capacity=1", first.message());
+
+    reportRefusalsIfDue(logger.logger(), &counters, start.addDuration(.fromSeconds(120)), &next_summary);
+    try testing.expectEqual(1, logger.recordedEvents().len);
+
+    counters.record(.no_worker_capacity);
+    reportRefusalsIfDue(logger.logger(), &counters, start.addDuration(.fromSeconds(121)), &next_summary);
+    try testing.expectEqual(1, logger.recordedEvents().len);
+    reportRefusalsIfDue(logger.logger(), &counters, start.addDuration(.fromSeconds(182)), &next_summary);
+    try testing.expectEqual(2, logger.recordedEvents().len);
+    const second = logger.recordedEvents()[1];
+    try testing.expectEqual(logging.Logger.Level.warn, second.level.?);
+    try testing.expectEqualStrings("cron: connection refusals max_clients=0 buffer_limit=0 no_worker_capacity=1", second.message());
+}
 
 test "cron flushes the AOF and swallows flush errors" {
     const testing = std.testing;

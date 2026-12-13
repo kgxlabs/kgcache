@@ -43,6 +43,8 @@ not cover stored data, session metadata, kernel buffers, or all temporary comman
 allocations, so it is not a total process-memory limit.
 
 New connections are closed when connection or buffer capacity is exhausted.
+Every 60 seconds, cron logs one warning with counts for `max_clients`,
+`buffer_limit`, and `no_worker_capacity` if any new connections were refused.
 An active connection is closed if its next buffer reservation cannot fit.
 `maxclients` is an upper bound; memory pressure, worker overload, and operating
 system descriptor limits can prevent reaching it.
