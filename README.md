@@ -13,6 +13,11 @@ of Redis commands over RESP2 and RESP3. Use it to cache strings or binary
 values, expire keys, and keep data across restarts with snapshots or an
 append-only file.
 
+kgcache uses I/O multiplexing to serve many client connections on each worker
+thread. Workers use epoll on Linux and kqueue on macOS to wait for socket
+readiness. See the [architecture guide](docs/contribute/architecture.md) for
+the worker layout, request flow, and scheduling limits.
+
 kgcache is experimental. It fits local services and cache workloads that use
 its [supported commands](docs/commands/README.md). Check the
 [compatibility reference](docs/reference/compatibility.md) before connecting

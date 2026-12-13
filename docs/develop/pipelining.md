@@ -44,6 +44,11 @@ transaction, which kgcache does not implement.
 
 ## When a reader falls behind
 
+kgcache uses [I/O multiplexing](../contribute/architecture.md) to share each
+worker thread across many connections. If a reply write would block, the
+worker keeps that session's pending bytes and serves other ready sessions.
+Commands still run in order within each connection.
+
 Suppose `fruit` is the only key. Client A requests it several times, then
 sends `DEL fruit` in the same pipeline. It pauses reading long enough for the
 server's send buffer to fill. Client B shares the same worker and database.

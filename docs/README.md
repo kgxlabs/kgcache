@@ -37,8 +37,11 @@ working example, then use the reference pages for exact behavior.
 
 ## Contribute to kgcache
 
-The [contributor guides](contribute/README.md) cover development, testing,
-architecture, and releases. Start with [CONTRIBUTING.md](../CONTRIBUTING.md)
+The [architecture guide](contribute/architecture.md) explains how I/O
+multiplexing lets each worker serve many connections, with diagrams for
+request flow and scheduling. The [contributor guides](contribute/README.md)
+cover development, testing, internal design, and releases.
+Start with [CONTRIBUTING.md](../CONTRIBUTING.md)
 when opening a change.
 
 These pages describe current `main`. A release contains the behavior of its

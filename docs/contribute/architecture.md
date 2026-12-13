@@ -1,10 +1,52 @@
-# Follow a request through kgcache
+# Architecture and I/O multiplexing
 
 [Docs](../README.md) / [Contribute](README.md) / Architecture
 
+kgcache uses **I/O multiplexing**: each connection worker monitors many client
+sockets through one OS event queue. The OS reports sockets that can make
+progress. The worker then reads requests, runs commands, and writes replies.
+Socket reads and writes are nonblocking.
+
 The `threads` setting chooses how many connection workers the server starts
-(four by default). Each worker has one thread and serves many sessions. A
-connection stays on the same worker until it closes. Workers share the Store.
+(four by default). Each worker has one thread, one poller, and one ready queue.
+A session holds the state for one client connection. A connection stays on
+the same worker until it closes. Workers share the Store.
+
+## Worker layout
+
+```mermaid
+flowchart TD
+    Clients["TCP clients"] --> Listener["Server listener and accept loop"]
+    Listener --> Manager["ConnectionManager: reserve capacity and choose a worker"]
+    Manager --> Admission1["Worker 1 admission queue"]
+    Manager --> AdmissionN["Worker N admission queue"]
+    subgraph W1["Worker 1: one thread, many sessions"]
+        Admission1 --> Loop1["Event loop: poller, ready queue, session turns"]
+        Loop1 <--> Sessions1["Client sessions and nonblocking sockets"]
+    end
+    subgraph WN["Worker N: one thread, many sessions"]
+        AdmissionN --> LoopN["Event loop: poller, ready queue, session turns"]
+        LoopN <--> SessionsN["Client sessions and nonblocking sockets"]
+    end
+    Loop1 --> Store["Shared Store"]
+    LoopN --> Store
+```
+
+The diagram shows the client I/O path. Cron and persistence work have their
+own lifecycles, described later in this guide and in
+[persistence lifecycle](persistence.md).
+
+An idle connection keeps its session and socket, but needs no dedicated
+thread. When one client's socket cannot accept more reply bytes, its worker
+can serve other ready sessions. This keeps socket waits from occupying a
+worker thread for one client.
+
+Command handlers run synchronously on the owning worker. Different workers
+can execute commands concurrently against the shared Store, subject to its
+transaction locking. A slow command, lock wait, or synchronous persistence
+operation can still delay other sessions on that worker. The scheduling
+budgets below limit work between operations; they cannot interrupt a running
+command.
 
 ## Request and reply flow
 
@@ -85,10 +127,17 @@ See the [connection limits and refusal replies](../reference/configuration.md#ne
 
 ### How a worker shares its thread
 
-The worker registers the new socket with epoll on Linux or kqueue on macOS
-and publishes the session in the live client registry. Its ready queue holds
-sessions that can make progress now. A **turn** is one call to process a
-session from the head of that queue.
+The worker registers the new socket with its poller and publishes the session
+in the live client registry. The poller uses epoll on Linux or kqueue on macOS.
+It reports readiness; the session performs the actual reads and writes.
+Read readiness can mean data, EOF, or an error. It does not mean a complete
+RESP command has arrived. Write readiness does not mean a whole reply will
+fit. A nonblocking operation can still return `WouldBlock`.
+
+The worker's ready queue holds sessions that can make progress now, including
+sessions with work already buffered in memory. A **turn** is one call to
+process a session from the head of that queue. Repeated readiness events for
+an already queued session merge into its existing entry.
 
 ```mermaid
 flowchart TD
@@ -106,6 +155,35 @@ between operations, so an expensive command can run past the turn's time
 budget. For example, a 512 KiB reply takes several turns with the default
 64 KiB write budget, even when the socket stays writable. See the
 [scheduling defaults](../reference/configuration.md#network-and-databases).
+
+When a turn uses its budget and still has work, the worker puts the session
+at the tail of the ready queue. Buffered commands and unsent reply bytes can
+therefore resume without a new socket event. When the queue or admission
+queue has work, the next poll checks for events without waiting. Otherwise,
+the poller can wait for socket activity, a worker notification, or a capacity
+update deadline. New admissions and shutdown requests wake a waiting worker.
+
+### Readiness and backpressure
+
+The socket watches use level-triggered readiness. Linux does not set
+`EPOLLET`; macOS read and write filters do not set `EV_CLEAR`. A watched
+condition can be reported again while it still holds. The ready queue adds
+bounded turns and local continuations on top of those OS notifications.
+
+The worker enables write notifications only when a socket write returns
+`WouldBlock`. Most connected sockets are often writable, so watching all of
+them for writes would cause repeated wakeups with no pending work. While a
+session waits to write, its read watch is disabled. It retains its pending
+reply and write offset, then resumes when the socket becomes writable.
+
+This applies **backpressure** to a slow reader. The session finishes sending
+one reply before executing its next command. Other ready sessions can use
+the worker in the meantime. See the
+[slow-reader pipeline example](../develop/pipelining.md#when-a-reader-falls-behind).
+The shared [client buffer budget](../reference/configuration.md#network-and-databases)
+also limits how much buffer memory connections can reserve.
+
+### Inspect live sessions
 
 CLIENT INFO snapshots the caller's state. CLIENT LIST copies one row per live
 session under the registry lock. Each row reflects its own capture time. The
@@ -210,6 +288,18 @@ cleanup error produces a nonzero exit. Follow the
 | Snapshots and journal | [persistence/](../../src/persistence), [persistence_state.zig](../../src/persistence_state.zig) |
 | Snapshot codecs | [codec/](../../src/codec) |
 | Unit discovery | [tests.zig](../../src/tests.zig) |
+
+## Further reading
+
+- [Linux epoll overview](https://man7.org/linux/man-pages/man7/epoll.7.html):
+  interest lists, readiness events, level-triggered behavior, and ready-queue
+  scheduling considerations.
+- [Apple kqueue and kevent manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kqueue.2.html):
+  event filters, read and write readiness, and notification flags.
+
+These references explain the OS mechanisms. kgcache's worker ownership,
+admission policy, and turn budgets are defined by the implementation linked
+above.
 
 The server owns cache behavior and persistence. Integration with the kgx
 platform is separate work.

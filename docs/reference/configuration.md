@@ -36,6 +36,14 @@ The buffer setting does not change the fixed
 [request limits](protocol.md#request-limits). There is no `maxmemory` setting.
 Port 0 creates an ephemeral listener; it does not disable TCP.
 
+`threads` counts connection workers, not clients or all process threads.
+Each worker uses I/O multiplexing to serve many sockets through epoll on
+Linux or kqueue on macOS. Connections stay on their assigned worker, and
+workers share the Store. Increasing `threads` adds event loops; it does not
+remove shared Store contention or move existing connections between workers.
+See [architecture](../contribute/architecture.md) for the worker layout and
+scheduling flow.
+
 The client buffer budget covers input capacity, pending replies, and temporary
 copies during input growth. It is shared across all workers and is not allocated
 up front. Input buffers retain their capacity until disconnect. This budget does
