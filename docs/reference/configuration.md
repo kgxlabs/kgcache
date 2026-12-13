@@ -42,7 +42,11 @@ up front. Input buffers retain their capacity until disconnect. This budget does
 not cover stored data, session metadata, kernel buffers, or all temporary command
 allocations, so it is not a total process-memory limit.
 
-New connections are closed when connection or buffer capacity is exhausted.
+When the server refuses a new connection, it makes one nonblocking attempt to
+send a RESP error before closing the socket. The reply is
+`-ERR max number of clients reached` for `maxclients` and
+`-ERR server at capacity` for the buffer limit or worker capacity.
+A client may receive a partial reply or only see the connection close.
 Every 60 seconds, cron logs one warning with counts for `max_clients`,
 `buffer_limit`, and `no_worker_capacity` if any new connections were refused.
 An active connection is closed if its next buffer reservation cannot fit.

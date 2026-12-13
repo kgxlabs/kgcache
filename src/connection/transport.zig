@@ -16,6 +16,7 @@ pub const writeSome = Backend.writeSome;
 
 pub fn init() error{UnsupportedPlatform}!Interface {
     if (native_backend == null) return error.UnsupportedPlatform;
+
     return .{ .vtable = &Backend.vtable };
 }
 

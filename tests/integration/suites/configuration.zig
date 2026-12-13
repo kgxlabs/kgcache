@@ -24,13 +24,14 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8
 
 fn checkClientLimits(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8, artifact_dir: ?[]const u8) !void {
     // Exercise each shared limit with multiple workers and no test settings.
-    for ([_][]const []const u8{
-        &.{ "--maxclients", "1" },
-        &.{ "--client-buffer-memory-limit", "2047" },
-    }) |args| {
+    const Case = struct { args: []const []const u8, reply: []const u8 };
+    for ([_]Case{
+        .{ .args = &.{ "--maxclients", "1" }, .reply = "-ERR max number of clients reached\r\n" },
+        .{ .args = &.{ "--client-buffer-memory-limit", "2047" }, .reply = "-ERR server at capacity\r\n" },
+    }) |case| {
         const server = try support.ServerProcess.create(io, allocator, executable_path, .{
             .extra_config = "maxclients 2\nthreads 2\nclient-buffer-memory-limit 4096\n",
-            .extra_args = args,
+            .extra_args = case.args,
             .artifact_dir = artifact_dir,
         });
         defer server.destroy();
@@ -43,12 +44,11 @@ fn checkClientLimits(io: std.Io, allocator: std.mem.Allocator, executable_path: 
 
         const refused = try server.address.?.connect(io, .{ .mode = .stream });
         defer refused.close(io);
-        var byte: [1]u8 = undefined;
-        if (server.readExact(refused.socket.handle, &byte)) |_| {
-            return error.ExpectedConnectionRefusal;
-        } else |err| {
-            if (err != error.PrematureReplyEnd and err != error.ConnectionResetByPeer) return err;
-        }
+        var buffer: [64]u8 = undefined;
+        const reply = buffer[0..case.reply.len];
+        try server.readExact(refused.socket.handle, reply);
+        try std.testing.expectEqualStrings(case.reply, reply);
+        try std.testing.expectError(error.PrematureReplyEnd, server.readExact(refused.socket.handle, buffer[0..1]));
         try resp_client.sendAndExpect(io, server, client.socket.handle, ping, "+PONG\r\n");
         try server.stop();
     }

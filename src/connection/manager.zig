@@ -8,6 +8,7 @@ const Admission = @import("admission.zig");
 const ServerBudget = @import("server_budget.zig");
 const Lock = @import("../lock.zig");
 const socket_metadata = @import("socket_metadata.zig");
+const transport = @import("transport.zig");
 const logging = @import("../logger.zig");
 const store = @import("../store.zig");
 
@@ -44,6 +45,7 @@ pub const Options = struct {
     local_endpoint: LocalEndpointFn = socket_metadata.localEndpoint,
     spawn_worker: ?SpawnWorkerFn = null,
     capacity_settings: ?CapacitySettings = null,
+    transport: ?transport.Interface = null,
 };
 
 pub const InitParams = struct {
@@ -107,8 +109,9 @@ _connection_buffer_size: usize,
 _stopping: std.atomic.Value(bool) = .init(false),
 _spawn_worker: ?SpawnWorkerFn,
 _local_endpoint: LocalEndpointFn,
+_transport: transport.Interface,
 
-pub fn init(config: InitConfig) ConnectionManager {
+pub fn init(config: InitConfig) !ConnectionManager {
     const params, const options = switch (config) {
         .default => |params| .{ params, Options{} },
         .with_runtime_config => |custom| .{ custom.params, custom.options },
@@ -126,6 +129,7 @@ pub fn init(config: InitConfig) ConnectionManager {
         ._worker_selector = WorkerSelector.LinearScan.init(params.io, params.allocator),
         ._spawn_worker = options.spawn_worker,
         ._local_endpoint = options.local_endpoint,
+        ._transport = options.transport orelse try transport.init(),
     };
 }
 
@@ -221,6 +225,12 @@ pub fn register(self: *ConnectionManager, stream: std.Io.net.Stream) !AdmissionO
 }
 
 fn refuse(self: *ConnectionManager, stream: std.Io.net.Stream, reason: RefusalReason) AdmissionOutcome {
+    const reply: []const u8 = switch (reason) {
+        .max_clients => "-ERR max number of clients reached\r\n",
+        .buffer_limit, .no_worker_capacity => "-ERR server at capacity\r\n",
+    };
+    // A short write or a busy socket must not delay the next accept.
+    _ = self._transport.sendOnce(stream.socket.handle, reply) catch {};
     stream.close(self._io);
     return .{ .refused = reason };
 }

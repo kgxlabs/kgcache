@@ -4,10 +4,11 @@ const logging = @import("../logger.zig");
 const store = @import("../store.zig");
 const TestNetwork = @import("test_network.zig");
 const ConnectionManager = @import("manager.zig");
+const transport = @import("transport.zig");
 const ClientWorker = @import("worker.zig");
 const connection_testing = @import("testing.zig");
 
-fn init(allocator: std.mem.Allocator, io: std.Io, data_store: *store.Store) ConnectionManager {
+fn init(allocator: std.mem.Allocator, io: std.Io, data_store: *store.Store, manager_transport: ?transport.Interface) !ConnectionManager {
     return ConnectionManager.init(.{ .with_runtime_config = .{
         .params = .{
             .io = io,
@@ -17,7 +18,7 @@ fn init(allocator: std.mem.Allocator, io: std.Io, data_store: *store.Store) Conn
             .failure_handler = .{ .context = data_store, .notify = connection_testing.unexpectedWorkerFailure },
             .connection_buffer_size = 1024,
         },
-        .options = .{ .capacity_settings = connection_testing.managerSettings(1024) },
+        .options = .{ .capacity_settings = connection_testing.managerSettings(1024), .transport = manager_transport },
     } });
 }
 
@@ -30,7 +31,7 @@ test "partial pool startup failure rolls back new workers and preserves the exis
     };
     var mock = store.MockStore.init();
     var data_store = mock.store();
-    var manager = init(testing.allocator, testing.io, &data_store);
+    var manager = try init(testing.allocator, testing.io, &data_store, null);
     defer manager.deinit() catch unreachable;
     manager._spawn_worker = Spawner.spawn;
     try manager.start(1);
@@ -86,7 +87,7 @@ test "failed registration wake signals supervision and drains the accepted conne
     var data_store = mock.store();
     var logger = logging.TestLogger.init();
     var recorder: Recorder = .{};
-    var manager = init(testing.allocator, testing.io, &data_store);
+    var manager = try init(testing.allocator, testing.io, &data_store, null);
     defer manager.deinit() catch unreachable;
     manager._logger = logger.logger();
     manager._failure_handler = .{ .context = &recorder, .notify = Recorder.notify };
@@ -114,7 +115,7 @@ test "failed registration wake signals supervision and drains the accepted conne
 fn startPool(allocator: std.mem.Allocator) !void {
     var mock = store.MockStore.init();
     var data_store = mock.store();
-    var manager = init(allocator, testing.io, &data_store);
+    var manager = try init(allocator, testing.io, &data_store, null);
     defer manager.deinit() catch unreachable;
     try manager.start(2);
 }
@@ -135,17 +136,48 @@ test "taking refusal counts starts a fresh count for each reason" {
 }
 
 test "registration refusal and ID exhaustion close streams and return server reservations" {
+    const Sender = struct {
+        network: *TestNetwork,
+        manager: *ConnectionManager,
+        calls: usize = 0,
+
+        fn sendOnce(ptr: ?*anyopaque, fd: std.Io.net.Socket.Handle, bytes: []const u8) transport.WriteError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            testing.expectEqualStrings("-ERR server at capacity\r\n", bytes) catch unreachable;
+            testing.expectEqual(@as(usize, @intCast(fd - 1)), self.network.close_calls.load(.acquire)) catch unreachable;
+            if (self.manager._budget) |*budget| {
+                testing.expectEqual(0, budget._connections_used) catch unreachable;
+                testing.expectEqual(0, budget._buffer_bytes_used) catch unreachable;
+            }
+
+            return switch (self.calls) {
+                1 => 1,
+                2 => error.WouldBlock,
+                3 => error.Interrupted,
+                else => unreachable,
+            };
+        }
+    };
     var network = TestNetwork.init(testing.io, 0);
     var mock = store.MockStore.init();
     var data_store = mock.store();
-    var manager = init(testing.allocator, network.io(), &data_store);
+    var manager: ConnectionManager = undefined;
+    var sender: Sender = .{ .network = &network, .manager = &manager };
+    var vtable = (try transport.init()).vtable.*;
+    vtable.sendOnce = Sender.sendOnce;
+    manager = try init(testing.allocator, network.io(), &data_store, .{ .ptr = &sender, .vtable = &vtable });
     defer manager.deinit() catch unreachable;
     const Outcome = ConnectionManager.AdmissionOutcome;
     try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(1)));
+    try testing.expectEqual(1, sender.calls);
+    try testing.expectEqual(1, network.close_calls.load(.acquire));
     try manager.start(1);
     manager._workers.items[0].closeAdmission();
     manager._next_connection_id = std.math.maxInt(i64);
     try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(2)));
+    try testing.expectEqual(2, sender.calls);
+    try testing.expectEqual(2, network.close_calls.load(.acquire));
     for (3..5) |handle| {
         try testing.expectError(error.ConnectionIdExhausted, manager.register(TestNetwork.stream(handle)));
     }
@@ -153,19 +185,25 @@ test "registration refusal and ID exhaustion close streams and return server res
     try testing.expectEqual(0, manager._budget.?._connections_used);
     try testing.expectEqual(0, manager._budget.?._buffer_bytes_used);
     try testing.expectEqual(4, network.close_calls.load(.acquire));
+    try testing.expectEqual(2, sender.calls);
     try manager.deinit();
     try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(5)));
+    try testing.expectEqual(3, sender.calls);
     try testing.expectEqual(5, network.close_calls.load(.acquire));
 }
 
 test "server budget refusal preserves the active session" {
-    for ([_]ConnectionManager.RefusalReason{ .max_clients, .buffer_limit }) |reason| {
+    const Case = struct { reason: ConnectionManager.RefusalReason, reply: []const u8 };
+    for ([_]Case{
+        .{ .reason = .max_clients, .reply = "-ERR max number of clients reached\r\n" },
+        .{ .reason = .buffer_limit, .reply = "-ERR server at capacity\r\n" },
+    }) |case| {
         var mock = store.MockStore.init();
         var data_store = mock.store();
-        var manager = init(testing.allocator, testing.io, &data_store);
+        var manager = try init(testing.allocator, testing.io, &data_store, null);
         defer manager.deinit() catch unreachable;
         const limits = &manager._capacity_settings.?.server_limits;
-        switch (reason) {
+        switch (case.reason) {
             .max_clients => limits.max_connections = 1,
             .buffer_limit => limits.max_buffer_bytes = 2 * manager._capacity_settings.?.worker_limits.initial_buffer_bytes - 1,
             .no_worker_capacity => unreachable,
@@ -180,7 +218,8 @@ test "server budget refusal preserves the active session" {
         defer listener.deinit(testing.io);
         const refused = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
         defer refused.close(testing.io);
-        try testing.expectEqual(ConnectionManager.AdmissionOutcome{ .refused = reason }, try manager.register(try listener.accept(testing.io)));
+        try testing.expectEqual(ConnectionManager.AdmissionOutcome{ .refused = case.reason }, try manager.register(try listener.accept(testing.io)));
+        try connection_testing.expectReply(refused, case.reply);
         var buffer: [1]u8 = undefined;
         const message = try refused.socket.receiveTimeout(testing.io, &buffer, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
         try testing.expectEqual(0, message.data.len);
@@ -216,7 +255,7 @@ test "one worker serves another session during backpressure and joins on shutdow
     _ = try data_store.set(.{ .key = "fruit", .value = value, .condition = null, .expires_at = null, .response = null }, 0);
 
     var test_logger = logging.TestLogger.init();
-    var manager = ConnectionManager.init(.{ .default = .{
+    var manager = try ConnectionManager.init(.{ .default = .{
         .io = testing.io,
         .allocator = testing.allocator,
         .logger = test_logger.logger(),
@@ -302,7 +341,7 @@ test "a pooled worker reuses its thread while sessions keep unique IDs and actua
     const socket_metadata = @import("socket_metadata.zig");
     var mock = store.MockStore.init();
     var data_store = mock.store();
-    var manager = init(testing.allocator, testing.io, &data_store);
+    var manager = try init(testing.allocator, testing.io, &data_store, null);
     defer manager.deinit() catch unreachable;
     try manager.start(1);
     const worker = manager._workers.items[0];

@@ -36,6 +36,7 @@ pub const Script = struct {
     const vtable: transport.Interface.VTable = .{
         .read = read,
         .write = write,
+        .sendOnce = sendOnce,
     };
 
     pub fn interface(self: *Script) transport.Interface {
@@ -87,6 +88,11 @@ pub const Script = struct {
 
     fn written(self: *const Script) []const u8 {
         return self.output[0..self.sent];
+    }
+
+    fn sendOnce(ptr: ?*anyopaque, fd: std.Io.net.Socket.Handle, bytes: []const u8) transport.WriteError!usize {
+        if (bytes.len == 0) return error.InvalidArgument;
+        return write(ptr, fd, &.{bytes}, bytes.len);
     }
 };
 

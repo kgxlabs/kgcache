@@ -158,7 +158,7 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
         maybe_aof_journal,
     );
     self._store = self._mem_store.store();
-    self._connection_manager = ConnectionManager.init(.{ .with_runtime_config = .{
+    self._connection_manager = try ConnectionManager.init(.{ .with_runtime_config = .{
         .params = .{
             .io = io,
             .allocator = allocator,
