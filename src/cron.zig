@@ -8,6 +8,9 @@ const expiration = @import("expiration.zig");
 const time = @import("time.zig");
 const Lock = @import("lock.zig");
 const logging = @import("logger.zig");
+const ConnectionManager = @import("connection/manager.zig");
+
+const refusal_summary_interval: std.Io.Duration = .fromSeconds(60);
 
 pub fn run(
     io: std.Io,
@@ -18,9 +21,11 @@ pub fn run(
     data_store: *store.Store,
     maybe_aof: ?persistence.JournalPersistence,
     config: Config,
+    refusal_counters: *ConnectionManager.RefusalCounters,
     stop_requested: *const std.atomic.Value(bool),
 ) void {
     const round_duration = std.Io.Duration.fromMilliseconds(config.cron_interval_ms);
+    var next_refusal_summary = std.Io.Clock.awake.now(io).addDuration(refusal_summary_interval);
     var start: usize = 0;
 
     while (!stop_requested.load(.acquire)) {
@@ -31,6 +36,8 @@ pub fn run(
         };
 
         if (stop_requested.load(.acquire)) return;
+
+        reportRefusalsIfDue(logger, refusal_counters, std.Io.Clock.awake.now(io), &next_refusal_summary);
 
         const next_start = expiration.runRound(io, allocator, data_storages, start, config) catch |err| {
             logger.err("cron: expiration round failed", err, @errorReturnTrace());
@@ -79,6 +86,19 @@ pub fn run(
             triggerSaveIfDue(logger, data_store, persistence_state, time.nowMs(io), config);
         }
     }
+}
+
+fn reportRefusalsIfDue(
+    logger: logging.Logger,
+    counters: *ConnectionManager.RefusalCounters,
+    now: std.Io.Timestamp,
+    next_summary: *std.Io.Timestamp,
+) void {
+    if (now.nanoseconds < next_summary.nanoseconds) return;
+    next_summary.* = now.addDuration(refusal_summary_interval);
+    // TODO: Take the counters here when the summary warning is implemented.
+    _ = logger;
+    _ = counters;
 }
 
 /// Must be called while holding a PersistenceState session so another save

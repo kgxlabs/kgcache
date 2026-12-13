@@ -119,6 +119,21 @@ fn startPool(allocator: std.mem.Allocator) !void {
     try manager.start(2);
 }
 
+test "taking refusal counts starts a fresh count for each reason" {
+    const Counts = ConnectionManager.RefusalCounters.Counts;
+    var counters: ConnectionManager.RefusalCounters = .{};
+    counters.record(.max_clients);
+    counters.record(.buffer_limit);
+    counters.record(.buffer_limit);
+    counters.record(.no_worker_capacity);
+    try testing.expectEqual(Counts.init(.{
+        .max_clients = 1,
+        .buffer_limit = 2,
+        .no_worker_capacity = 1,
+    }), counters.take());
+    try testing.expectEqual(Counts.initFill(0), counters.take());
+}
+
 test "registration refusal and ID exhaustion close streams and return server reservations" {
     var network = TestNetwork.init(testing.io, 0);
     var mock = store.MockStore.init();
@@ -144,27 +159,34 @@ test "registration refusal and ID exhaustion close streams and return server res
 }
 
 test "server budget refusal preserves the active session" {
-    var mock = store.MockStore.init();
-    var data_store = mock.store();
-    var manager = init(testing.allocator, testing.io, &data_store);
-    defer manager.deinit() catch unreachable;
-    manager._capacity_settings.?.server_limits.max_connections = 1;
-    try manager.start(1);
-    const client = try connection_testing.connect(&manager);
-    defer client.close(testing.io);
-    try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
-    try connection_testing.expectReply(client, "+PONG\r\n");
-    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try address.listen(testing.io, .{ .reuse_address = true });
-    defer listener.deinit(testing.io);
-    const refused = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
-    defer refused.close(testing.io);
-    try testing.expectEqual(ConnectionManager.AdmissionOutcome{ .refused = .budget_exhausted }, try manager.register(try listener.accept(testing.io)));
-    var buffer: [1]u8 = undefined;
-    const message = try refused.socket.receiveTimeout(testing.io, &buffer, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
-    try testing.expectEqual(0, message.data.len);
-    try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
-    try connection_testing.expectReply(client, "+PONG\r\n");
+    for ([_]ConnectionManager.RefusalReason{ .max_clients, .buffer_limit }) |reason| {
+        var mock = store.MockStore.init();
+        var data_store = mock.store();
+        var manager = init(testing.allocator, testing.io, &data_store);
+        defer manager.deinit() catch unreachable;
+        const limits = &manager._capacity_settings.?.server_limits;
+        switch (reason) {
+            .max_clients => limits.max_connections = 1,
+            .buffer_limit => limits.max_buffer_bytes = 2 * manager._capacity_settings.?.worker_limits.initial_buffer_bytes - 1,
+            .no_worker_capacity => unreachable,
+        }
+        try manager.start(1);
+        const client = try connection_testing.connect(&manager);
+        defer client.close(testing.io);
+        try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
+        try connection_testing.expectReply(client, "+PONG\r\n");
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try address.listen(testing.io, .{ .reuse_address = true });
+        defer listener.deinit(testing.io);
+        const refused = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+        defer refused.close(testing.io);
+        try testing.expectEqual(ConnectionManager.AdmissionOutcome{ .refused = reason }, try manager.register(try listener.accept(testing.io)));
+        var buffer: [1]u8 = undefined;
+        const message = try refused.socket.receiveTimeout(testing.io, &buffer, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+        try testing.expectEqual(0, message.data.len);
+        try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
+        try connection_testing.expectReply(client, "+PONG\r\n");
+    }
 }
 
 test "one worker serves another session during backpressure and joins on shutdown" {

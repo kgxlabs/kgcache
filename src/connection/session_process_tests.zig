@@ -121,7 +121,7 @@ const Fixture = struct {
         });
         errdefer self.admission.deinit() catch unreachable;
         try testing.expect(self.admission.markRunning());
-        var reservation = self.server.reserveNewSession(config.input).?;
+        var reservation = self.server.reserveNewSession(config.input).reserved;
         errdefer reservation.release() catch unreachable;
         const stream = TestNetwork.stream(1);
         var pending: ?Admission.PendingSession = .{

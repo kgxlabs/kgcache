@@ -799,7 +799,7 @@ const SessionSetupTest = struct {
         var registry = ClientRegistry.init(io, allocator);
         defer registry.deinit();
         var budget = ServerBudget.init(io, .{ .max_connections = 1, .max_buffer_bytes = 16 });
-        var reservation = budget.reserveNewSession(16).?;
+        var reservation = budget.reserveNewSession(16).reserved;
         var backend: Backend = .{ .fail_add = case == .poller_failure, .fail_remove = case == .rollback_failure };
         var poller_vtable: Poller.Interface.VTable = undefined;
         poller_vtable.add = Backend.add;
@@ -940,7 +940,7 @@ test "worker serves another session during backpressure and returns charges on s
         var pending: ?PendingSession = .{
             .id = id_,
             .stream = TestNetwork.stream(id_),
-            .server_reservation = budget.reserveNewSession(64).?,
+            .server_reservation = budget.reserveNewSession(64).reserved,
             .worker_buffer_charge = 0,
             .enqueued_at_ns = .zero,
         };

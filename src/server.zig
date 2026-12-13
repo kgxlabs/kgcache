@@ -52,6 +52,7 @@ _data_storages: []storage.Interface,
 _mem_store: store.MemoryStore,
 _store: store.Store,
 _connection_manager: ConnectionManager,
+_refusal_counters: ConnectionManager.RefusalCounters,
 // Retained through manager cleanup, including callbacks from draining workers.
 _worker_failure_lock: Lock,
 _worker_failure_event: std.Io.Event = .unset,
@@ -90,6 +91,7 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
     self._logger = logger;
     self._lifecycle_hooks = options.lifecycle_hooks;
     self._listener = null;
+    self._refusal_counters = .{};
     self._cron_stop_requested = .init(false);
     self._cron_thread = null;
     self._aof = null;
@@ -271,12 +273,10 @@ fn acceptConnections(self: *Server) anyerror!void {
             );
             continue;
         };
+
         switch (admission_outcome) {
             .accepted => {},
-            .refused => |reason| self._logger.warn(switch (reason) {
-                .budget_exhausted => "server: connection refused: session budget exhausted",
-                .no_worker_capacity => "server: connection refused: no worker capacity available",
-            }),
+            .refused => |reason| self._refusal_counters.record(reason),
         }
     }
 }
@@ -401,6 +401,7 @@ fn startCron(self: *Server) !void {
         &self._store,
         aof_journal,
         self._config,
+        &self._refusal_counters,
         &self._cron_stop_requested,
     });
 }

@@ -370,6 +370,8 @@ fn stageReply(self: *ClientSession, value: protocol.Reply) !void {
 
     const length = counter.fullCount();
 
+    // TODO: Define streaming or an explicit output-limit policy for valid large replies.
+    // https://github.com/kgxlabs/kgcache/issues/292
     if (length > max_reply_bytes) return error.ReplyTooLarge;
 
     const size: usize = @intCast(length);
@@ -434,7 +436,7 @@ test "buffer release rejection stops the session and preserves remaining charges
     var logger = logging.TestLogger.init();
 
     var session: ClientSession = undefined;
-    session._server_reservation = server.reserveNewSession(4).?;
+    session._server_reservation = server.reserveNewSession(4).reserved;
     defer session._server_reservation.?.release() catch unreachable;
     session._admission = &admission;
     session._worker_buffer_charge = 4;

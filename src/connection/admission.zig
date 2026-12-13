@@ -393,7 +393,7 @@ test "enqueue commits ownership and buffer charges across a ring wrap" {
             .id = index + 1,
             .stream = TestNetwork.stream(index + 1),
             .enqueued_at_ns = .zero,
-            .server_reservation = budget.reserveNewSession(4).?,
+            .server_reservation = budget.reserveNewSession(4).reserved,
             .worker_buffer_charge = 0,
         };
         const original = pending.?;
@@ -416,7 +416,7 @@ test "enqueue commits ownership and buffer charges across a ring wrap" {
         .id = 3,
         .stream = TestNetwork.stream(3),
         .enqueued_at_ns = .zero,
-        .server_reservation = budget.reserveNewSession(4).?,
+        .server_reservation = budget.reserveNewSession(4).reserved,
         .worker_buffer_charge = 0,
     };
     const original = rejected;

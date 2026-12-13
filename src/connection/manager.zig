@@ -67,17 +67,26 @@ pub const AdmissionOutcome = union(enum) {
     accepted,
     refused: RefusalReason,
 };
-pub const RefusalReason = enum {
-    budget_exhausted,
-    no_worker_capacity,
-};
 
-const PrepareError = error{
-    ManagerStopping,
-    NoWorkerCapacity,
-    CapacityNotConfigured,
-    BudgetExhausted,
-    ConnectionIdExhausted,
+pub const RefusalReason = enum { max_clients, buffer_limit, no_worker_capacity };
+
+pub const RefusalCounters = struct {
+    pub const Counts = std.EnumArray(RefusalReason, u64);
+
+    counts: std.EnumArray(RefusalReason, std.atomic.Value(u64)) = .initFill(.init(0)),
+
+    pub fn record(self: *RefusalCounters, reason: RefusalReason) void {
+        _ = self.counts.getPtr(reason).fetchAdd(1, .monotonic);
+    }
+
+    pub fn take(self: *RefusalCounters) Counts {
+        var counts: Counts = undefined;
+        for (std.enums.values(RefusalReason)) |reason| {
+            counts.set(reason, self.counts.getPtr(reason).swap(0, .monotonic));
+        }
+
+        return counts;
+    }
 };
 
 _io: std.Io,
@@ -183,67 +192,62 @@ pub fn start(self: *ConnectionManager, thread_count: u16) !void {
 
 // Consumes the stream on every return. Expected refusal is a normal outcome.
 pub fn register(self: *ConnectionManager, stream: std.Io.net.Stream) !AdmissionOutcome {
-    // Manger keeps the ownership of pending session to be able to retry on different workers
-    var pending: ?ClientWorker.PendingSession = self.preparePending(stream) catch |err| switch (err) {
-        error.ManagerStopping, error.NoWorkerCapacity => return .{ .refused = .no_worker_capacity },
-        error.BudgetExhausted => return .{ .refused = .budget_exhausted },
-        else => return err,
-    };
-
-    var selection = self._worker_selector.selector().selection(std.Io.Clock.awake.now(self._io)) catch |err| {
-        self.closeUnassigned(&pending);
-        return err;
-    };
-    while (selection.next()) |worker_id| {
-        const worker = self._workers.items[worker_id];
-        worker.register(&pending) catch |err| {
-            if (pending == null) return error.InvalidRegistrationState;
-            if (err == error.InvalidRegistrationState) {
-                self.closeUnassigned(&pending);
-                return err;
-            }
-            continue;
-        };
-
-        if (pending != null) return error.InvalidRegistrationState;
-        return .accepted;
-    }
-
-    self.closeUnassigned(&pending);
-    return .{ .refused = .no_worker_capacity };
-}
-
-// Owns the stream until a complete pending connection can be returned.
-fn preparePending(self: *ConnectionManager, stream: std.Io.net.Stream) PrepareError!ClientWorker.PendingSession {
     errdefer stream.close(self._io);
 
-    if (self._stopping.load(.acquire)) return error.ManagerStopping;
+    // TODO: figoure out the reason
+    if (self._stopping.load(.acquire)) return self.refuse(stream, .no_worker_capacity);
 
-    const budget = if (self._budget) |*active| active else return error.NoWorkerCapacity;
+    // TODO: figure out the reason
+    const budget = if (self._budget) |*active| active else return self.refuse(stream, .no_worker_capacity);
     const settings = self._capacity_settings orelse return error.CapacityNotConfigured;
-    var reservation = budget.reserveNewSession(settings.worker_limits.initial_buffer_bytes) orelse {
-        return error.BudgetExhausted;
-    };
-    errdefer reservation.release() catch |err| {
-        self._logger.err("connection manager: failed to release server reservation", err, @errorReturnTrace());
+    var reservation = switch (budget.reserveNewSession(settings.worker_limits.initial_buffer_bytes)) {
+        .reserved => |token| token,
+        .refused => |reason| return self.refuse(stream, switch (reason) {
+            .max_clients => .max_clients,
+            .buffer_limit => .buffer_limit,
+        }),
     };
 
-    return .{
+    const assigned = self.assignWorker(stream, reservation) catch |err| {
+        reservation.release() catch |release_err| {
+            self._logger.err("connection manager: failed to release server reservation", release_err, @errorReturnTrace());
+        };
+        return err;
+    };
+    if (assigned) return .accepted;
+
+    try reservation.release();
+    return self.refuse(stream, .no_worker_capacity);
+}
+
+fn refuse(self: *ConnectionManager, stream: std.Io.net.Stream, reason: RefusalReason) AdmissionOutcome {
+    stream.close(self._io);
+    return .{ .refused = reason };
+}
+
+// A worker takes the stream and reservation together on successful enqueue.
+fn assignWorker(self: *ConnectionManager, stream: std.Io.net.Stream, reservation: ServerBudget.Reservation) !bool {
+    var pending: ?ClientWorker.PendingSession = .{
         .id = try self.nextConnectionId(),
         .stream = stream,
         .enqueued_at_ns = .zero,
         .server_reservation = reservation,
         .worker_buffer_charge = 0,
     };
-}
+    var selection = try self._worker_selector.selector().selection(std.Io.Clock.awake.now(self._io));
 
-fn closeUnassigned(self: *ConnectionManager, pending: *?ClientWorker.PendingSession) void {
-    var entry = pending.* orelse return;
-    pending.* = null;
-    entry.stream.close(self._io);
-    entry.server_reservation.release() catch |err| {
-        self._logger.err("connection manager: failed to release server reservation", err, @errorReturnTrace());
-    };
+    while (selection.next()) |worker_id| {
+        self._workers.items[worker_id].register(&pending) catch |err| switch (err) {
+            error.InvalidRegistrationState => return err,
+            else => continue,
+        };
+
+        if (pending != null) return error.InvalidRegistrationState;
+
+        return true;
+    }
+
+    return false;
 }
 
 fn createWorker(self: *ConnectionManager, worker_id: WorkerSelector.Interface.WorkerId, settings: CapacitySettings) !*ClientWorker {

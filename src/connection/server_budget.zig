@@ -22,17 +22,23 @@ pub fn init(io: std.Io, limits: Limits) ServerBudget {
     return .{ ._lock = Lock.init(io), ._limits = limits };
 }
 
-// Null means a normal resource refusal. A reservation performs no allocation.
-pub fn reserveNewSession(self: *ServerBudget, initial_buffer_bytes: usize) ?Reservation {
+pub const RefusalReason = enum { max_clients, buffer_limit };
+
+pub const ReserveOutcome = union(enum) {
+    reserved: Reservation,
+    refused: RefusalReason,
+};
+
+pub fn reserveNewSession(self: *ServerBudget, initial_buffer_bytes: usize) ReserveOutcome {
     var tx = self._lock.beginUncancelable();
     defer tx.end();
 
-    if (self._connections_used >= self._limits.max_connections) return null;
-    if (initial_buffer_bytes > self._limits.max_buffer_bytes - self._buffer_bytes_used) return null;
+    if (self._connections_used >= self._limits.max_connections) return .{ .refused = .max_clients };
+    if (initial_buffer_bytes > self._limits.max_buffer_bytes - self._buffer_bytes_used) return .{ .refused = .buffer_limit };
 
     self._connections_used += 1;
     self._buffer_bytes_used += initial_buffer_bytes;
-    return .{ .budget = self, .buffer_bytes = initial_buffer_bytes };
+    return .{ .reserved = .{ .budget = self, .buffer_bytes = initial_buffer_bytes } };
 }
 
 // Move with the connection. Do not use copies as independent reservations.
@@ -89,10 +95,11 @@ test "server budget limits must be positive" {
 test "server budget refuses sessions atomically and reuses released capacity" {
     const testing = std.testing;
     var budget = ServerBudget.init(testing.io, .{ .max_connections = 2, .max_buffer_bytes = 10 });
-    var first = budget.reserveNewSession(6).?;
-    try testing.expect(budget.reserveNewSession(5) == null);
-    var second = budget.reserveNewSession(4).?;
-    try testing.expect(budget.reserveNewSession(0) == null);
+    var first = budget.reserveNewSession(6).reserved;
+    try testing.expectEqual(ReserveOutcome{ .refused = .buffer_limit }, budget.reserveNewSession(5));
+    var second = budget.reserveNewSession(4).reserved;
+    try testing.expectEqual(ReserveOutcome{ .refused = .max_clients }, budget.reserveNewSession(0));
+    try testing.expectEqual(ReserveOutcome{ .refused = .max_clients }, budget.reserveNewSession(1));
     try testing.expect(!first.tryReserveBuffer(1));
     try testing.expectEqual(6, first.buffer_bytes);
 
@@ -100,13 +107,13 @@ test "server budget refuses sessions atomically and reuses released capacity" {
     try testing.expect(second.tryReserveBuffer(2));
     try testing.expectEqual(6, second.buffer_bytes);
     try first.release();
-    var replacement = budget.reserveNewSession(4).?;
+    var replacement = budget.reserveNewSession(4).reserved;
     try testing.expect(!replacement.tryReserveBuffer(1));
     try second.release();
     try replacement.release();
 
-    var full = budget.reserveNewSession(10).?;
-    var empty = budget.reserveNewSession(0).?;
+    var full = budget.reserveNewSession(10).reserved;
+    var empty = budget.reserveNewSession(0).reserved;
     try testing.expect(empty.tryReserveBuffer(0));
     try empty.releaseBuffer(0);
     try full.releaseBuffer(10);
@@ -121,14 +128,14 @@ test "server budget checks buffer requests without overflow" {
     const testing = std.testing;
     const maximum = std.math.maxInt(usize);
     var budget = ServerBudget.init(testing.io, .{ .max_connections = 2, .max_buffer_bytes = maximum });
-    var first = budget.reserveNewSession(1).?;
-    try testing.expect(budget.reserveNewSession(maximum) == null);
+    var first = budget.reserveNewSession(1).reserved;
+    try testing.expectEqual(ReserveOutcome{ .refused = .buffer_limit }, budget.reserveNewSession(maximum));
     try testing.expect(!first.tryReserveBuffer(maximum));
     try testing.expect(first.tryReserveBuffer(maximum - 1));
     try testing.expectEqual(maximum, first.buffer_bytes);
     try testing.expect(!first.tryReserveBuffer(1));
     try first.release();
-    var full = budget.reserveNewSession(maximum).?;
+    var full = budget.reserveNewSession(maximum).reserved;
     try full.release();
     try testing.expectEqual(0, budget._buffer_bytes_used);
 }
@@ -136,7 +143,7 @@ test "server budget checks buffer requests without overflow" {
 test "invalid budget releases leave accounting unchanged" {
     const testing = std.testing;
     var budget = ServerBudget.init(testing.io, .{ .max_connections = 1, .max_buffer_bytes = 10 });
-    var reservation = budget.reserveNewSession(5).?;
+    var reservation = budget.reserveNewSession(5).reserved;
     try testing.expectError(error.InvalidBufferRelease, reservation.releaseBuffer(6));
     try testing.expectEqual(5, reservation.buffer_bytes);
     try testing.expectEqual(5, budget._buffer_bytes_used);
