@@ -6,6 +6,7 @@ on:
       - main
       - 'release/**'
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
   workflow_call:
 
 permissions:
@@ -14,6 +15,7 @@ permissions:
 jobs:
   tests:
     name: Zig tests on ${{ matrix.os }}
+    if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +70,7 @@ jobs:
     # Branch protection and release automation use this exact check name.
     name: Unit and process integration tests
     needs: [tests, client-tests, client-tests-macos]
-    if: always()
+    if: always() && github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     steps:
       - name: Require successful test runs on both platforms
