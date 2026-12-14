@@ -1,7 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Cli = @import("cli.zig");
+const Config = @import("config.zig");
 const ConfigLoader = @import("config/loader.zig");
+const process_resource = @import("process_resource.zig");
+const ProcessResource = process_resource.Interface;
+const poller = @import("connection/poller.zig");
 pub const Server = @import("server.zig");
 const ReadyPipe = @import("readiness.zig");
 pub const logging = @import("logger.zig");
@@ -19,10 +24,14 @@ pub const ConfigureServer = struct {
 pub const Options = struct {
     lifecycle_hooks: ?LifecycleHooks = null,
     configure_server: ?ConfigureServer = null,
+    process_resource: ?ProcessResource = if (builtin.is_test) TestResource.unlimited else null,
 };
 
 // TODO: If we get more process related budget, give `Budget` a separate module
 const Budget = struct {
+    // Covers standard and inherited handles, listener, readiness, refusal and persistence.
+    const fixed_descriptors = 32;
+
     requested_max_clients: u32,
     reserve: u64,
     required: u64,
@@ -44,7 +53,44 @@ const Budget = struct {
 
         return @intCast(@min(self.requested_max_clients, usable - self.reserve));
     }
+
+    const Result = struct {
+        effective: u32,
+        reserve: u64,
+        limits: struct {
+            before: ProcessResource.Limits,
+            after: ProcessResource.Limits,
+        },
+        raise_error: ?ProcessResource.RaiseError,
+    };
+
+    fn negotiate(self: Budget, resource: ProcessResource) !Result {
+        const before = try resource.readLimits(.open_files);
+        const target = @min(self.required, before.hard, before.platform_ceiling orelse ProcessResource.Limits.unlimited);
+        var after = before;
+        var raise_error: ?ProcessResource.RaiseError = null;
+
+        if (target > before.soft) {
+            resource.raiseSoftLimit(.open_files, target, before.hard) catch |err| {
+                // Catching the error instead of throwing to let the process succeed even if we can't raise the soft limits
+                raise_error = err;
+            };
+            after = try resource.readLimits(.open_files);
+        }
+
+        return .{
+            .effective = self.effectiveMaxClients(after.soft, after.platform_ceiling) catch 0,
+            .reserve = self.reserve,
+            .limits = .{ .before = before, .after = after },
+            .raise_error = raise_error,
+        };
+    }
 };
+
+fn clientDescriptorBudget(config: Config, adapter: ?ProcessResource) !Budget.Result {
+    const budget = try Budget.init(config.max_clients, config.threads, Budget.fixed_descriptors, poller.descriptors_per_worker);
+    return budget.negotiate(adapter orelse try process_resource.init());
+}
 
 const LifecycleContext = struct {
     ready_pipe: ReadyPipe,
@@ -181,6 +227,36 @@ pub fn run(init: std.process.Init, logger: logging.Logger, options: Options) !vo
     };
     defer lifecycle_context.ready_pipe.close();
 
+    const budget = clientDescriptorBudget(config, options.process_resource) catch |err| {
+        logger.err("app: failed to determine the open-file budget", err, @errorReturnTrace());
+        return err;
+    };
+
+    if (budget.effective < config.max_clients) {
+        var buffer: [320]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "app: open-file budget requested={d} effective={d} reserve={d} " ++
+            "soft_before={d} soft_after={d} hard={d} platform_ceiling={?d} raise_error={s}", .{
+            config.max_clients,
+            budget.effective,
+            budget.reserve,
+            budget.limits.before.soft,
+            budget.limits.after.soft,
+            budget.limits.after.hard,
+            budget.limits.after.platform_ceiling,
+            if (budget.raise_error) |err| @errorName(err) else "none",
+        }) catch unreachable;
+
+        if (budget.effective == 0) {
+            logger.err(message, error.InsufficientFileDescriptors, null);
+            return error.InsufficientFileDescriptors;
+        }
+
+        logger.warn(message);
+    }
+
+    var runtime_config = config;
+    runtime_config.max_clients = budget.effective;
+
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
 
@@ -189,7 +265,7 @@ pub fn run(init: std.process.Init, logger: logging.Logger, options: Options) !vo
     const signal_handlers = ServerSignalHandlers.install(init.io);
     defer signal_handlers.restore();
 
-    const server = Server.create(init.io, gpa.allocator(), config, logger, .{
+    const server = Server.create(init.io, gpa.allocator(), runtime_config, logger, .{
         .lifecycle_hooks = lifecycle_context.lifecycleHooks(),
     }) catch |err| {
         logger.err("app: failed to create server", err, @errorReturnTrace());
@@ -265,6 +341,73 @@ fn waitForShutdownSignal(io: std.Io) std.Io.Cancelable!std.posix.SIG {
 fn shutdownHandler(signal: std.posix.SIG) callconv(.c) void {
     shutdown_signal_number.store(@intFromEnum(signal), .release);
     shutdown_event.set(shutdown_io);
+}
+
+const TestResource = struct {
+    const unlimited: ProcessResource = .{ .vtable = &vtable };
+    const vtable: ProcessResource.VTable = .{ .readLimits = read, .raiseSoftLimit = raise };
+
+    before: ProcessResource.Limits,
+    after: ProcessResource.ReadError!ProcessResource.Limits,
+    deny_raise: bool,
+    reads: usize = 0,
+    target: ?u64 = null,
+    hard: ?u64 = null,
+
+    fn read(ptr: ?*anyopaque, _: ProcessResource.Resource) ProcessResource.ReadError!ProcessResource.Limits {
+        const context = ptr orelse return .{
+            .soft = ProcessResource.Limits.unlimited,
+            .hard = ProcessResource.Limits.unlimited,
+        };
+        const self: *TestResource = @ptrCast(@alignCast(context));
+        self.reads += 1;
+        return if (self.reads == 1) self.before else self.after;
+    }
+
+    fn raise(ptr: ?*anyopaque, _: ProcessResource.Resource, target: u64, hard: u64) ProcessResource.RaiseError!void {
+        const self: *TestResource = @ptrCast(@alignCast(ptr.?));
+        self.target = target;
+        self.hard = hard;
+        if (self.deny_raise) return error.PermissionDenied;
+    }
+};
+
+test "client descriptor negotiation uses readback after every attempted raise" {
+    const budget = try Budget.init(100, 4, 32, 3);
+    const Case = struct {
+        soft: u64,
+        hard: u64 = ProcessResource.Limits.unlimited,
+        ceiling: ?u64 = null,
+        target: ?u64 = null,
+        readback: ProcessResource.ReadError!u64 = 0,
+        denied: bool = false,
+        effective: ProcessResource.ReadError!u32,
+    };
+    for ([_]Case{
+        .{ .soft = 200, .effective = 100 },
+        .{ .soft = 64, .target = 144, .readback = 144, .effective = 100 },
+        .{ .soft = 50, .hard = 75, .target = 75, .readback = 75, .effective = 31 },
+        .{ .soft = 50, .ceiling = 80, .target = 80, .readback = 77, .effective = 33 },
+        .{ .soft = 50, .target = 144, .denied = true, .readback = 45, .effective = 1 },
+        .{ .soft = 200, .ceiling = 44, .effective = 0 },
+        .{ .soft = 50, .target = 144, .readback = error.PermissionDenied, .effective = error.PermissionDenied },
+    }) |case| {
+        var fake: TestResource = .{
+            .before = .{ .soft = case.soft, .hard = case.hard, .platform_ceiling = case.ceiling },
+            .after = if (case.readback) |soft| .{ .soft = soft, .hard = case.hard, .platform_ceiling = case.ceiling } else |err| err,
+            .deny_raise = case.denied,
+        };
+        const result = budget.negotiate(.{ .ptr = &fake, .vtable = &TestResource.vtable });
+        if (case.effective) |effective| {
+            const actual = try result;
+            const expected_error: ?ProcessResource.RaiseError = if (case.denied) error.PermissionDenied else null;
+            try std.testing.expectEqual(effective, actual.effective);
+            try std.testing.expectEqual(expected_error, actual.raise_error);
+        } else |err| try std.testing.expectError(err, result);
+        try std.testing.expectEqual(case.target, fake.target);
+        try std.testing.expectEqual(if (case.target != null) case.hard else null, fake.hard);
+        try std.testing.expectEqual(@as(usize, if (case.target != null) 2 else 1), fake.reads);
+    }
 }
 
 test "client descriptor budget uses the actual soft limit and platform ceiling" {
