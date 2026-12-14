@@ -22,6 +22,7 @@ const definitions = [_]DirectiveDefinition{
     integerDirective("connection-buffer-size", "connection_buffer_size", usize, 1, std.math.maxInt(usize)),
     integerDirective("client-buffer-memory-limit", "client_buffer_memory_limit", usize, 1, std.math.maxInt(usize)),
     integerDirective("maxclients", "max_clients", u32, 1, std.math.maxInt(u32)),
+    integerDirective("max-fd-backoff-ms", "max_fd_backoff_ms", u32, 1, std.math.maxInt(u32)),
     integerDirective("threads", "threads", u16, 1, 128),
     integerDirective("databases", "num_databases", usize, 1, @min(std.math.maxInt(u32), std.math.maxInt(usize))),
     stringDirective("dir", "dir", Config.validateDir),
@@ -379,7 +380,7 @@ test {
 test "find returns static definitions and matches names case-sensitively" {
     const testing = std.testing;
     const entries = all();
-    try testing.expectEqual(26, entries.len);
+    try testing.expectEqual(27, entries.len);
 
     for (entries, 0..) |definition, index| {
         try testing.expect(find(definition.name).? == &entries[index]);
@@ -426,6 +427,7 @@ test "single-value preparation and application agree with file parsing for every
         .{ .line = "connection-buffer-size 2048", .value = .{ .usize_value = 2048 } },
         .{ .line = "client-buffer-memory-limit 8192", .value = .{ .usize_value = 8192 } },
         .{ .line = "maxclients 20000", .value = .{ .u32_value = 20000 } },
+        .{ .line = "max-fd-backoff-ms 250", .value = .{ .u32_value = 250 } },
         .{ .line = "threads 8", .value = .{ .u16_value = 8 } },
         .{ .line = "databases 4", .value = .{ .usize_value = 4 } },
         .{ .line = "dir data files", .value = .{ .string = "data files" } },
@@ -471,6 +473,7 @@ test "integer callbacks enforce every directive's boundaries and number syntax" 
         .{ .name = "connection-buffer-size", .minimum = 1, .maximum = std.math.maxInt(usize) },
         .{ .name = "client-buffer-memory-limit", .minimum = 1, .maximum = std.math.maxInt(usize) },
         .{ .name = "maxclients", .minimum = 1, .maximum = std.math.maxInt(u32) },
+        .{ .name = "max-fd-backoff-ms", .minimum = 1, .maximum = std.math.maxInt(u32) },
         .{ .name = "threads", .minimum = 1, .maximum = 128 },
         .{ .name = "databases", .minimum = 1, .maximum = @min(std.math.maxInt(u32), std.math.maxInt(usize)) },
         .{ .name = "cron-interval-ms", .minimum = 1, .maximum = std.math.maxInt(i64) },

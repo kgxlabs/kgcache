@@ -71,6 +71,7 @@ _cron_thread: ?std.Thread = null,
 // corruption. Heap allocation gives `self` a permanent address before any
 // self-referential field is built.
 pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: logging.Logger, options: Options) !*Server {
+    if (config.max_fd_backoff_ms == 0) return error.InvalidValue;
     const capacity_settings = try settings.general(config);
     const self = try allocator.create(Server);
     errdefer allocator.destroy(self);
@@ -263,8 +264,8 @@ fn waitForWorkerFailure(self: *Server) anyerror!void {
 }
 
 fn acceptConnections(self: *Server) anyerror!void {
-    const initial_delay_ms = 50;
-    var retry_delay_ms: u16 = initial_delay_ms;
+    const max_delay_ms = self._config.max_fd_backoff_ms;
+    var retry_delay_ms: u32 = 0;
 
     while (true) {
         var slot = self._connection_manager.reserveClientSlot();
@@ -273,22 +274,26 @@ fn acceptConnections(self: *Server) anyerror!void {
 
             switch (err) {
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
-                    if (retry_delay_ms == initial_delay_ms) self._logger.warn(switch (err) {
-                        error.ProcessFdQuotaExceeded => "server: accept paused at the process file descriptor limit",
-                        else => "server: accept paused at the system file descriptor limit",
-                    });
+                    if (retry_delay_ms == 0) {
+                        self._logger.warn(switch (err) {
+                            error.ProcessFdQuotaExceeded => "server: accept paused at the process file descriptor limit",
+                            else => "server: accept paused at the system file descriptor limit",
+                        });
+                        retry_delay_ms = @min(50, max_delay_ms);
+                    } else {
+                        retry_delay_ms = @min(retry_delay_ms *| 2, max_delay_ms);
+                    }
 
                     try self._io.sleep(.fromMilliseconds(retry_delay_ms), .awake);
-                    retry_delay_ms = @min(2 * retry_delay_ms, 1000);
                     continue;
                 },
                 else => return err,
             }
         };
 
-        if (retry_delay_ms != initial_delay_ms) {
+        if (retry_delay_ms != 0) {
             self._logger.info("server: accept recovered from file descriptor exhaustion");
-            retry_delay_ms = initial_delay_ms;
+            retry_delay_ms = 0;
         }
 
         const admission_outcome = self._connection_manager.register(stream, slot) catch |err| {
@@ -503,10 +508,16 @@ test "ready hook failure returns the source error and stops cron before cleanup"
 }
 
 test "accept releases its slot during descriptor backoff and resets the delay on recovery" {
+    try expectAcceptBackoff(Config.default().max_fd_backoff_ms, &.{ 50, 100, 200, 400, 800, 1000, 1000, 50 });
+    try expectAcceptBackoff(125, &.{ 50, 100, 125, 125, 50 });
+    try expectAcceptBackoff(20, &.{ 20, 20, 20 });
+}
+
+fn expectAcceptBackoff(max_delay_ms: u32, expected_delays: []const i64) !void {
     const testing = std.testing;
     const connection_testing = @import("connection/testing.zig");
     const Retry = struct {
-        const delays_ms = [_]i64{ 50, 100, 200, 400, 800, 1000, 1000, 50 };
+        delays_ms: []const i64,
         server: *Server,
         sleeps: usize = 0,
         recovered: bool = false,
@@ -515,7 +526,7 @@ test "accept releases its slot during descriptor backoff and resets the delay on
             const self: *@This() = @ptrCast(@alignCast(userdata.?));
             if (self.recovered) return error.ProcessFdQuotaExceeded;
             std.debug.assert(self.server._connection_manager._budget.?._connections_used == 1);
-            if (self.sleeps < delays_ms.len - 1) return error.SystemFdQuotaExceeded;
+            if (self.sleeps < self.delays_ms.len - 1) return error.SystemFdQuotaExceeded;
             self.recovered = true;
             return testing.io.vtable.netAccept(testing.io.userdata, fd, options);
         }
@@ -523,14 +534,18 @@ test "accept releases its slot during descriptor backoff and resets the delay on
         fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
             const self: *@This() = @ptrCast(@alignCast(userdata.?));
             testing.expectEqual(.awake, timeout.duration.clock) catch unreachable;
-            testing.expectEqual(delays_ms[self.sleeps], timeout.duration.raw.toMilliseconds()) catch unreachable;
+            testing.expectEqual(self.delays_ms[self.sleeps], timeout.duration.raw.toMilliseconds()) catch unreachable;
             self.sleeps += 1;
             if (self.recovered) return error.Canceled;
             std.debug.assert(self.server._connection_manager._budget.?._connections_used == 0);
         }
     };
     var logger = logging.TestLogger.init();
-    const server = try Server.create(testing.io, testing.allocator, .{ .threads = 1, .max_clients = 1 }, logger.logger(), .{});
+    const server = try Server.create(testing.io, testing.allocator, .{
+        .threads = 1,
+        .max_clients = 1,
+        .max_fd_backoff_ms = max_delay_ms,
+    }, logger.logger(), .{});
     defer server.destroy(.cleanup) catch unreachable;
     try server._connection_manager.start(1);
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
@@ -541,13 +556,13 @@ test "accept releases its slot during descriptor backoff and resets the delay on
     var vtable = testing.io.vtable.*;
     vtable.netAccept = Retry.accept;
     vtable.sleep = Retry.sleep;
-    var retry: Retry = .{ .server = server };
+    var retry: Retry = .{ .server = server, .delays_ms = expected_delays };
     {
         server._io = .{ .userdata = &retry, .vtable = &vtable };
         defer server._io = testing.io;
         try testing.expectError(error.Canceled, server.acceptConnections());
     }
-    try testing.expectEqual(Retry.delays_ms.len, retry.sleeps);
+    try testing.expectEqual(expected_delays.len, retry.sleeps);
     try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
     try connection_testing.expectReply(client, "+PONG\r\n");
     try server._connection_manager.deinit();

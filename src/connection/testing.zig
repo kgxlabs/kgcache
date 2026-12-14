@@ -73,7 +73,7 @@ pub fn connect(manager: *Manager) !std.Io.net.Stream {
     defer listener.deinit(io);
     const client = try listener.socket.address.connect(io, .{ .mode = .stream });
     errdefer client.close(io);
-    try std.testing.expectEqual(Manager.AdmissionOutcome.accepted, try manager.register(try listener.accept(io)));
+    try std.testing.expectEqual(Manager.AdmissionOutcome.accepted, try manager.register(try listener.accept(io), null));
     return client;
 }
 

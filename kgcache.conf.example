@@ -49,6 +49,10 @@
 # Shared limit on queued, initializing, and active clients. Range: 1 to 4294967295.
 # maxclients 10000
 
+# Maximum listener retry delay in milliseconds after file descriptor exhaustion.
+# Use a positive value. A value below 50 ms also shortens the first wait.
+# max-fd-backoff-ms 1000
+
 # Connection worker count. Range: 1 to 128.
 # threads 4
 

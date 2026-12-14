@@ -16,6 +16,7 @@ pub const Options = struct {
     extra_config: []const u8 = "",
     /// Borrowed CLI arguments. Keep their storage alive through the fixture's lifetime.
     extra_args: []const []const u8 = &.{},
+    launch_prefix: []const []const u8 = &.{},
     /// Disable when extra_args supplies readiness arguments for a rejected startup.
     auto_ready_fd: bool = true,
     artifact_dir: ?[]const u8 = null,
@@ -169,6 +170,7 @@ pub const ServerProcess = struct {
         const ready_fd_arg = try std.fmt.bufPrint(&fd_buffer, "{d}", .{ready_fds[1]});
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.allocator);
+        try argv.appendSlice(self.allocator, self.options.launch_prefix);
         try argv.append(self.allocator, self.executable_path);
         const config_arg_index = if (self.options.config_subpath != null) self.options.config_arg_index else 0;
         try argv.appendSlice(self.allocator, self.options.extra_args[0..config_arg_index]);

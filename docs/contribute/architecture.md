@@ -116,10 +116,16 @@ value for GET semantics even when a condition rejects the write. DEL uses a
 | [ClientWorker](../../src/connection/worker.zig) | Owns its poller and ready queue. Sets up sessions and closes their streams. |
 | [ClientSession](../../src/connection/session.zig) | Holds one connection's input buffer, pending reply, database selection, and protocol mode |
 
-On accept, the manager reserves one connection slot and the initial input
-buffer. It tries eligible workers in order of increasing load, using worker
-busy time, ready-queue delay, and pending setup work. When scores tie, the
-starting worker rotates. Each worker rechecks its capacity before taking
+Before calling `accept()`, the listener asks the manager to reserve one client
+slot. An accept error releases that slot. If the OS reports descriptor
+exhaustion, only the accept task waits before retrying.
+
+After a successful accept, the manager takes ownership of the stream and any
+reserved slot. If the server was full before the call, the manager checks
+again because a client may have disconnected. Once it has a slot, it reserves
+the initial input buffer. It tries eligible workers in order of increasing
+load, using worker busy time, ready-queue delay, and pending setup work.
+When scores tie, the starting worker rotates. Each worker rechecks its capacity before taking
 ownership. If none can take the socket, the manager releases the reservation.
 On a capacity refusal it makes one attempt to send a RESP error, then closes
 the socket.
@@ -207,6 +213,7 @@ bound address after every configured worker is running.
 
 ```mermaid
 flowchart TD
+    Budget["Determine the effective client cap"] --> Create
     Create["Load data, then run optional configure_server"] --> Start["Bind listener, start cron, then start workers"]
     Start -->|All workers running| Ready["Call ready hook, then write ready pipe if configured"]
     Ready -->|Success| Accept["Start accepting connections"]

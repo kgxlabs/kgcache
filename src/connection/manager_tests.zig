@@ -169,17 +169,17 @@ test "registration refusal and ID exhaustion close streams and return server res
     manager = try init(testing.allocator, network.io(), &data_store, .{ .ptr = &sender, .vtable = &vtable });
     defer manager.deinit() catch unreachable;
     const Outcome = ConnectionManager.AdmissionOutcome;
-    try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(1)));
+    try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(1), null));
     try testing.expectEqual(1, sender.calls);
     try testing.expectEqual(1, network.close_calls.load(.acquire));
     try manager.start(1);
     manager._workers.items[0].closeAdmission();
     manager._next_connection_id = std.math.maxInt(i64);
-    try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(2)));
+    try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(2), null));
     try testing.expectEqual(2, sender.calls);
     try testing.expectEqual(2, network.close_calls.load(.acquire));
     for (3..5) |handle| {
-        try testing.expectError(error.ConnectionIdExhausted, manager.register(TestNetwork.stream(handle)));
+        try testing.expectError(error.ConnectionIdExhausted, manager.register(TestNetwork.stream(handle), null));
     }
     try testing.expectEqual(@as(u64, std.math.maxInt(i64)) + 1, manager._next_connection_id);
     try testing.expectEqual(0, manager._budget.?._connections_used);
@@ -187,7 +187,7 @@ test "registration refusal and ID exhaustion close streams and return server res
     try testing.expectEqual(4, network.close_calls.load(.acquire));
     try testing.expectEqual(2, sender.calls);
     try manager.deinit();
-    try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(5)));
+    try testing.expectEqual(Outcome{ .refused = .no_worker_capacity }, try manager.register(TestNetwork.stream(5), null));
     try testing.expectEqual(3, sender.calls);
     try testing.expectEqual(5, network.close_calls.load(.acquire));
 }
@@ -218,7 +218,7 @@ test "server budget refusal preserves the active session" {
         defer listener.deinit(testing.io);
         const refused = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
         defer refused.close(testing.io);
-        try testing.expectEqual(ConnectionManager.AdmissionOutcome{ .refused = case.reason }, try manager.register(try listener.accept(testing.io)));
+        try testing.expectEqual(ConnectionManager.AdmissionOutcome{ .refused = case.reason }, try manager.register(try listener.accept(testing.io), null));
         try connection_testing.expectReply(refused, case.reply);
         var buffer: [1]u8 = undefined;
         const message = try refused.socket.receiveTimeout(testing.io, &buffer, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
@@ -282,11 +282,11 @@ test "one worker serves another session during backpressure and joins on shutdow
         server_stream.close(testing.io);
         return err;
     };
-    try testing.expectEqual(ConnectionManager.AdmissionOutcome.accepted, try manager.register(server_stream));
+    try testing.expectEqual(ConnectionManager.AdmissionOutcome.accepted, try manager.register(server_stream, null));
 
     const observer = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
     defer observer.close(testing.io);
-    try testing.expectEqual(ConnectionManager.AdmissionOutcome.accepted, try manager.register(try listener.accept(testing.io)));
+    try testing.expectEqual(ConnectionManager.AdmissionOutcome.accepted, try manager.register(try listener.accept(testing.io), null));
 
     var request_writer = client.writer(testing.io, &.{});
     try request_writer.interface.writeAll("*2\r\n$3\r\nGET\r\n$5\r\nfruit\r\n*2\r\n$3\r\nDEL\r\n$5\r\nfruit\r\n");
@@ -360,7 +360,7 @@ test "a pooled worker reuses its thread while sessions keep unique IDs and actua
             const peer = try socket_metadata.localEndpoint(testing.io, client.socket.handle);
             const before = std.Io.Clock.awake.now(testing.io);
             const accepted = try listener.accept(testing.io);
-            try testing.expectEqual(ConnectionManager.AdmissionOutcome.accepted, try manager.register(accepted));
+            try testing.expectEqual(ConnectionManager.AdmissionOutcome.accepted, try manager.register(accepted, null));
             try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
             try connection_testing.expectReply(client, "+PONG\r\n");
             var snapshots = try manager._registry.snapshotLive(testing.io, testing.allocator);

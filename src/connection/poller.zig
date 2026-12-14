@@ -5,6 +5,13 @@ pub const Interface = @import("poller/interface.zig");
 pub const EPoller = @import("poller/epoller.zig");
 pub const KqueuePoller = @import("poller/kqueuepoller.zig");
 
+// Each worker owns the interrupt socket pair in addition to its native poller.
+pub const descriptors_per_worker = 2 + switch (builtin.os.tag) {
+    .linux => 2, // epoll and eventfd
+    .macos => 1, // kqueue
+    else => 0,
+};
+
 pub fn init(allocator: std.mem.Allocator) !Interface {
     return switch (builtin.os.tag) {
         .linux => Interface.init(EPoller, allocator),

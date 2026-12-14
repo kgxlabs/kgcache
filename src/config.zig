@@ -15,6 +15,7 @@ reuse_address: bool = true,
 connection_buffer_size: usize = 1024,
 client_buffer_memory_limit: usize = 256 * 1024 * 1024,
 max_clients: u32 = 10_000,
+max_fd_backoff_ms: u32 = 1000,
 threads: u16 = 4,
 num_databases: usize = 16,
 // Shared persistence directory, resolved from the process working directory.
