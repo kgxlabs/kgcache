@@ -21,6 +21,31 @@ pub const Options = struct {
     configure_server: ?ConfigureServer = null,
 };
 
+// TODO: If we get more process related budget, give `Budget` a separate module
+const Budget = struct {
+    requested_max_clients: u32,
+    reserve: u64,
+    required: u64,
+
+    fn init(requested_max_clients: u32, threads: u16, fixed_reserve: u64, descriptors_per_worker: u64) error{Overflow}!Budget {
+        const worker_reserve = try std.math.mul(u64, threads, descriptors_per_worker);
+        const reserve = try std.math.add(u64, fixed_reserve, worker_reserve);
+
+        return .{
+            .requested_max_clients = requested_max_clients,
+            .reserve = reserve,
+            .required = try std.math.add(u64, reserve, requested_max_clients),
+        };
+    }
+
+    fn effectiveMaxClients(self: Budget, actual_soft_limit: u64, platform_ceiling: ?u64) error{InsufficientFileDescriptors}!u32 {
+        const usable = @min(actual_soft_limit, platform_ceiling orelse actual_soft_limit);
+        if (usable <= self.reserve or self.requested_max_clients == 0) return error.InsufficientFileDescriptors;
+
+        return @intCast(@min(self.requested_max_clients, usable - self.reserve));
+    }
+};
+
 const LifecycleContext = struct {
     ready_pipe: ReadyPipe,
     caller_hooks: ?LifecycleHooks,
@@ -240,6 +265,31 @@ fn waitForShutdownSignal(io: std.Io) std.Io.Cancelable!std.posix.SIG {
 fn shutdownHandler(signal: std.posix.SIG) callconv(.c) void {
     shutdown_signal_number.store(@intFromEnum(signal), .release);
     shutdown_event.set(shutdown_io);
+}
+
+test "client descriptor budget uses the actual soft limit and platform ceiling" {
+    const testing = std.testing;
+    const budget = try Budget.init(100, 4, 32, 3);
+    try testing.expectEqual(44, budget.reserve);
+    try testing.expectEqual(144, budget.required);
+    try testing.expectError(error.InsufficientFileDescriptors, budget.effectiveMaxClients(43, null));
+    try testing.expectError(error.InsufficientFileDescriptors, budget.effectiveMaxClients(200, 44));
+    try testing.expectEqual(1, try budget.effectiveMaxClients(45, null));
+    try testing.expectEqual(2, try budget.effectiveMaxClients(200, 46));
+    try testing.expectEqual(100, try budget.effectiveMaxClients(200, null));
+}
+
+test "client descriptor budget supports the largest maxclients and checks overflow" {
+    const testing = std.testing;
+    const largest = std.math.maxInt(u32);
+    const budget = try Budget.init(largest, 4, 32, 4);
+    try testing.expectEqual(@as(u64, largest) + 48, budget.required);
+    try testing.expectEqual(largest, try budget.effectiveMaxClients(budget.required, null));
+
+    const limit = std.math.maxInt(u64);
+    try testing.expectError(error.Overflow, Budget.init(1, 2, 0, limit));
+    try testing.expectError(error.Overflow, Budget.init(1, 1, limit, 1));
+    try testing.expectError(error.Overflow, Budget.init(1, 1, limit, 0));
 }
 
 test "application reports loader failures once with the source error" {

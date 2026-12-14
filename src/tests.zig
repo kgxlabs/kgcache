@@ -71,6 +71,7 @@ test {
     _ = @import("config/loader_tests.zig");
     _ = @import("config/input_tests.zig");
     _ = @import("cli.zig");
+    _ = @import("process_resource.zig");
     _ = @import("healthcheck.zig");
     _ = @import("cli_tests.zig");
     _ = @import("readiness.zig");
