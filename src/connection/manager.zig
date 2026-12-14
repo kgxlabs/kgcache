@@ -193,23 +193,31 @@ pub fn start(self: *ConnectionManager, thread_count: u16) !void {
     }
 }
 
-// Consumes the stream on every return. Expected refusal is a normal outcome.
-pub fn register(self: *ConnectionManager, stream: std.Io.net.Stream) !AdmissionOutcome {
-    errdefer stream.close(self._io);
-
-    // TODO: figoure out the reason
-    if (self._stopping.load(.acquire)) return self.refuse(stream, .no_worker_capacity);
-
-    // TODO: figure out the reason
-    const budget = if (self._budget) |*active| active else return self.refuse(stream, .no_worker_capacity);
-    const settings = self._capacity_settings orelse return error.CapacityNotConfigured;
-    var reservation = switch (budget.reserveNewSession(settings.worker_limits.initial_buffer_bytes)) {
-        .reserved => |token| token,
-        .refused => |reason| return self.refuse(stream, switch (reason) {
-            .max_clients => .max_clients,
-            .buffer_limit => .buffer_limit,
-        }),
+// Reserve only the slot. Active clients can use the buffer budget while accept waits.
+pub fn reserveClientSlot(self: *ConnectionManager) ?ServerBudget.Reservation {
+    const budget = if (self._budget) |*active| active else return null;
+    return switch (budget.reserveNewSession(0)) {
+        .reserved => |slot| slot,
+        .refused => null,
     };
+}
+
+// Consumes the stream and any reserved slot on every return.
+pub fn register(self: *ConnectionManager, stream: std.Io.net.Stream, reserved_slot: ?ServerBudget.Reservation) !AdmissionOutcome {
+    errdefer stream.close(self._io);
+    var slot = reserved_slot;
+
+    if (self._stopping.load(.acquire) or self._budget == null) {
+        if (slot) |*reservation| try reservation.release();
+        return self.refuse(stream, .no_worker_capacity);
+    }
+
+    // A client may have disconnected while accept was waiting.
+    var reservation = slot orelse self.reserveClientSlot() orelse return self.refuse(stream, .max_clients);
+    if (!reservation.tryReserveBuffer(self._capacity_settings.?.worker_limits.initial_buffer_bytes)) {
+        try reservation.release();
+        return self.refuse(stream, .buffer_limit);
+    }
 
     const assigned = self.assignWorker(stream, reservation) catch |err| {
         reservation.release() catch |release_err| {

@@ -263,9 +263,35 @@ fn waitForWorkerFailure(self: *Server) anyerror!void {
 }
 
 fn acceptConnections(self: *Server) anyerror!void {
+    const initial_delay_ms = 50;
+    var retry_delay_ms: u16 = initial_delay_ms;
+
     while (true) {
-        const stream = try self._listener.?.accept(self._io);
-        const admission_outcome = self._connection_manager.register(stream) catch |err| {
+        var slot = self._connection_manager.reserveClientSlot();
+        const stream = self._listener.?.accept(self._io) catch |err| {
+            if (slot) |*reservation| try reservation.release();
+
+            switch (err) {
+                error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                    if (retry_delay_ms == initial_delay_ms) self._logger.warn(switch (err) {
+                        error.ProcessFdQuotaExceeded => "server: accept paused at the process file descriptor limit",
+                        else => "server: accept paused at the system file descriptor limit",
+                    });
+
+                    try self._io.sleep(.fromMilliseconds(retry_delay_ms), .awake);
+                    retry_delay_ms = @min(2 * retry_delay_ms, 1000);
+                    continue;
+                },
+                else => return err,
+            }
+        };
+
+        if (retry_delay_ms != initial_delay_ms) {
+            self._logger.info("server: accept recovered from file descriptor exhaustion");
+            retry_delay_ms = initial_delay_ms;
+        }
+
+        const admission_outcome = self._connection_manager.register(stream, slot) catch |err| {
             self._logger.err(
                 "server: failed to register incoming connection",
                 err,
@@ -474,4 +500,60 @@ test "ready hook failure returns the source error and stops cron before cleanup"
     needs_destroy = false;
     try server.destroy(.cleanup);
     try testing.expectEqual(@as(usize, 1), observer.drain_count);
+}
+
+test "accept releases its slot during descriptor backoff and resets the delay on recovery" {
+    const testing = std.testing;
+    const connection_testing = @import("connection/testing.zig");
+    const Retry = struct {
+        const delays_ms = [_]i64{ 50, 100, 200, 400, 800, 1000, 1000, 50 };
+        server: *Server,
+        sleeps: usize = 0,
+        recovered: bool = false,
+
+        fn accept(userdata: ?*anyopaque, fd: std.Io.net.Socket.Handle, options: std.Io.net.Server.AcceptOptions) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (self.recovered) return error.ProcessFdQuotaExceeded;
+            std.debug.assert(self.server._connection_manager._budget.?._connections_used == 1);
+            if (self.sleeps < delays_ms.len - 1) return error.SystemFdQuotaExceeded;
+            self.recovered = true;
+            return testing.io.vtable.netAccept(testing.io.userdata, fd, options);
+        }
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            testing.expectEqual(.awake, timeout.duration.clock) catch unreachable;
+            testing.expectEqual(delays_ms[self.sleeps], timeout.duration.raw.toMilliseconds()) catch unreachable;
+            self.sleeps += 1;
+            if (self.recovered) return error.Canceled;
+            std.debug.assert(self.server._connection_manager._budget.?._connections_used == 0);
+        }
+    };
+    var logger = logging.TestLogger.init();
+    const server = try Server.create(testing.io, testing.allocator, .{ .threads = 1, .max_clients = 1 }, logger.logger(), .{});
+    defer server.destroy(.cleanup) catch unreachable;
+    try server._connection_manager.start(1);
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    server._listener = try address.listen(testing.io, .{});
+    defer server._listener.?.deinit(testing.io);
+    const client = try server._listener.?.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer client.close(testing.io);
+    var vtable = testing.io.vtable.*;
+    vtable.netAccept = Retry.accept;
+    vtable.sleep = Retry.sleep;
+    var retry: Retry = .{ .server = server };
+    {
+        server._io = .{ .userdata = &retry, .vtable = &vtable };
+        defer server._io = testing.io;
+        try testing.expectError(error.Canceled, server.acceptConnections());
+    }
+    try testing.expectEqual(Retry.delays_ms.len, retry.sleeps);
+    try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
+    try connection_testing.expectReply(client, "+PONG\r\n");
+    try server._connection_manager.deinit();
+    const events = logger.recordedEvents();
+    try testing.expectEqual(3, events.len);
+    try testing.expectEqualStrings("server: accept paused at the system file descriptor limit", events[0].message());
+    try testing.expectEqualStrings("server: accept recovered from file descriptor exhaustion", events[1].message());
+    try testing.expectEqualStrings("server: accept paused at the process file descriptor limit", events[2].message());
 }
