@@ -9,6 +9,11 @@ const max_transfer_bytes: usize = switch (builtin.os.tag) {
     else => std.math.maxInt(isize),
 };
 
+pub fn enableTcpNoDelay(fd: std.Io.net.Socket.Handle) posix.SetSockOptError!void {
+    const enabled: c_int = 1;
+    try posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&enabled));
+}
+
 pub fn readSome(fd: std.Io.net.Socket.Handle, destination: []u8) Interface.ReadError!usize {
     if (destination.len == 0) return error.InvalidArgument;
 
