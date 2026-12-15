@@ -1348,6 +1348,12 @@
           "id": 483047558,
           "verified": true
         }
+      },
+      "alias": {
+        "intent": {
+          "line": null,
+          "latest": null
+        }
       }
     }
   },
