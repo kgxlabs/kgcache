@@ -1458,7 +1458,16 @@
         "object_sha": "71c41fd36db304565c002275f44057d29a171019",
         "epoch": "1797360424"
       },
-      "tag_object_sha": "71c41fd36db304565c002275f44057d29a171019"
+      "tag_object_sha": "71c41fd36db304565c002275f44057d29a171019",
+      "registry": {
+        "intent": {
+          "repository": "docker.io/kgxlabs/kgcache",
+          "transport": "candidate-164314edd25246aa74c3060935b8156bbbd3218b55ff27e382d325edf91d042c",
+          "engine_id": "84697b20-fa95-4f5f-ac5e-8256fac49dc2",
+          "image_id": "sha256:d1b8adcdda517b4a8651c741e3b8ed9faeadf9ed62da76e0f2daed11833492f5",
+          "candidate_sha256": "2a7d4ab2e189c44122528c6c4d5ab6cadd88e107a6d1e0a5ce093063402c9a07"
+        }
+      }
     }
   },
   "aliases": {
