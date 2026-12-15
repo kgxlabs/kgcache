@@ -1358,6 +1358,29 @@
           "verified": true
         }
       }
+    },
+    "164314edd25246aa74c3060935b8156bbbd3218b55ff27e382d325edf91d042c": {
+      "request_key": "164314edd25246aa74c3060935b8156bbbd3218b55ff27e382d325edf91d042c",
+      "source_sha": "dab52c6854ba6b9b56739dccdab0e1c101c10cd0",
+      "branch": "release/0.2.0-rc.3",
+      "version": "0.2.0-rc.3",
+      "policy_sha": "7a772d1f54c1a7369458e3995c10c19231671be6",
+      "event": {
+        "schema_version": 1,
+        "repository": "kgxlabs/kgcache",
+        "kind": "release",
+        "branch": "release/0.2.0-rc.3",
+        "source_sha": "dab52c6854ba6b9b56739dccdab0e1c101c10cd0",
+        "version": "0.2.0-rc.3",
+        "pr_number": 303,
+        "head_sha": "62c4bf352737f1a9fcefd75abad9f224c1d30dd1",
+        "merged_at": "2026-12-15T18:29:32Z",
+        "title": "docs: carry forward the build allocator guide for 0.2.0-rc.3",
+        "notes": "## Changes in 0.2.0-rc.3\n\n- Enable `TCP_NODELAY` on accepted connections so small replies can be sent promptly (#302).\n- Carry forward the build allocator guide from #299.\n\nCut from `main` at `7a772d1f54c1a7369458e3995c10c19231671be6`.",
+        "decision_ref": "https://github.com/kgxlabs/kgcache/pull/303"
+      },
+      "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
+      "status": "queued"
     }
   },
   "aliases": {
