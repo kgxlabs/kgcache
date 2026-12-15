@@ -1123,6 +1123,37 @@
             "src-feb7ff30fbb044a3a9aac24cba818df24b81547d0b770a271437783e6fc84408"
           ]
         }
+      },
+      "github": {
+        "intent": {
+          "tag_name": "v0.2.0-rc.1",
+          "name": "v0.2.0-rc.1",
+          "target_commitish": "5505c946d1442ef107826f1f3dfec025cdcdf889",
+          "prerelease": true,
+          "body": "Initial release candidate for 0.2.0.\n\nCut from reviewed main commit [5505c946d144](https://github.com/kgxlabs/kgcache/commit/5505c946d1442ef107826f1f3dfec025cdcdf889).\n\nMain pull request: [#277](https://github.com/kgxlabs/kgcache/pull/277).\n\n[Source and compatibility notes](https://github.com/kgxlabs/kgcache/blob/5505c946d1442ef107826f1f3dfec025cdcdf889/README.md#current-status-and-compatibility).\n\nImage: `docker.io/kgxlabs/kgcache@sha256:390f490376a957414be5dae5630bcb715c03085060dfa73773ae4c50cd0f8b57`\n\nPlatform: `linux/amd64`\nSource: `5505c946d1442ef107826f1f3dfec025cdcdf889`\n",
+          "assets": [
+            {
+              "name": "build-info.json",
+              "sha256": "80707d4208dda785e17e6d1e611f5f71883d4e1fb7c4dc5db206ff26a70222e9",
+              "bytes": 733
+            },
+            {
+              "name": "release-info.json",
+              "sha256": "08cedfffa313250b6145524bcd7d7a6da42aea9e0ffb0cb2ad5e10d735bc61d4",
+              "bytes": 1726
+            },
+            {
+              "name": "qualification.json",
+              "sha256": "758fb218df99013d9a1f6c0e647ba1d6184d8330c6de88a049a0d787b04bfc77",
+              "bytes": 3367
+            },
+            {
+              "name": "SHA256SUMS",
+              "sha256": "1f67863ce43a021a5a8e09ba982090ca90fc1a0bdfe84ffee358bd05b3e2c95b",
+              "bytes": 251
+            }
+          ]
+        }
       }
     }
   },
