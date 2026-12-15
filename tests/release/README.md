@@ -27,7 +27,8 @@ stable patch and numbered RC merges, state creation, reviewed main cuts, branch 
 actor access, main-first backports, reserved numbering, frozen notes, duplicate
 versions, and candidate retries. Historical merge commits in a branch base are
 allowed, while a release-request commit with multiple parents is rejected.
-Missing PR/history rules, non-squash methods, or extra bypass actors fail.
+Missing PR or history rules, release branches that allow non-squash methods,
+and extra bypass actors fail validation.
 
 Run `bash tests/release/maintenance-workflow.sh` to exercise the actual
 maintenance workflow preflight with local events and a tag API stub. It checks
