@@ -1310,6 +1310,37 @@
             "src-de79092212014c617d236e6fb8dc371bb328a779fb28a82bb851dc723fe72ec9"
           ]
         }
+      },
+      "github": {
+        "intent": {
+          "tag_name": "v0.2.0-rc.2",
+          "name": "v0.2.0-rc.2",
+          "target_commitish": "2c897ffe4538f8457a625b5f8cfc4bf44b85c2d2",
+          "prerelease": true,
+          "body": "## Changes in 0.2.0-rc.2\n\n- Add a build-time choice of server allocator in #298. Direct Zig builds default to `debug`.\n- Use `libc` for release binaries and qualified release images.\n- Document the `debug`, `libc`, and `smp` build options in the build guide.\n\nImage: `docker.io/kgxlabs/kgcache@sha256:dc58f9a792d83dfaf61b67770d7477db315a40b2d095fdfca11a9e01e6cee44a`\n\nPlatform: `linux/amd64`\nSource: `2c897ffe4538f8457a625b5f8cfc4bf44b85c2d2`\n",
+          "assets": [
+            {
+              "name": "build-info.json",
+              "sha256": "923323e9706189c0cd66c3cbf84eaba206eaf8cd52aed10595fddff62d122293",
+              "bytes": 733
+            },
+            {
+              "name": "release-info.json",
+              "sha256": "2df04a7be9b85b93ef54f520819bf9f8077d07d02bb6afa58a8b15b6d5882823",
+              "bytes": 1726
+            },
+            {
+              "name": "qualification.json",
+              "sha256": "4284e77c7a4694a1f98e5b2f569d4c1ea736ac7678d37457cbca93f34ca71733",
+              "bytes": 3381
+            },
+            {
+              "name": "SHA256SUMS",
+              "sha256": "04301c67eee1c815866e88c92550d6c0e7706c1c19c750fffd0025f8db4a9425",
+              "bytes": 251
+            }
+          ]
+        }
       }
     }
   },
