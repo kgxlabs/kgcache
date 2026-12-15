@@ -951,7 +951,7 @@
         }
       },
       "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
-      "status": "qualified",
+      "status": "tagged",
       "proposal": {
         "schema_version": 1,
         "mode": "release",
@@ -1083,7 +1083,8 @@
       "tag_intent": {
         "object_sha": "a0fb5ce002334e5a7bc361eb429c80611c95f771",
         "epoch": "1797311496"
-      }
+      },
+      "tag_object_sha": "a0fb5ce002334e5a7bc361eb429c80611c95f771"
     }
   },
   "aliases": {
