@@ -183,7 +183,7 @@ main() {
         "${artifacts:-$RELEASE_ROOT/test-artifacts/release/${platform//\//-}}"
 
     printf 'Building process test tools...\n'
-    release_compile "$compiler" "$probe_workspace/helpers" "$platform" "$version" \
+    release_compile "$compiler" "$probe_workspace/helpers" "$platform" "$version" "$RELEASE_ALLOCATOR" \
         integration-tools
     release_assert_source "$revision"
 

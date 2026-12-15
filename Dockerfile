@@ -26,7 +26,7 @@ COPY src/ src/
 ARG SOURCE_REVISION
 ARG SOURCE_DIRTY
 ARG VERSION
-ARG ALLOCATOR=debug
+ARG ALLOCATOR
 RUN --mount=type=cache,id=kgcache-zig-0.16.0-${BUILDARCH},target=/build/.zig-cache/toolchains,sharing=locked \
     --mount=type=cache,id=kgcache-objects-0.16.0-${BUILDARCH}-${TARGETOS}-${TARGETARCH},target=/build/.zig-cache/objects,sharing=locked \
     --mount=type=cache,id=kgcache-global-0.16.0-${BUILDARCH}-${TARGETOS}-${TARGETARCH},target=/root/.cache/zig,sharing=locked \

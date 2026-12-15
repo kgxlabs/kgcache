@@ -213,9 +213,9 @@ release_development_version() {
 # Keep server and test-tool compilation on the same release contract.
 # Extra arguments select optional Zig build steps such as integration-tools.
 release_compile() {
-    local compiler=$1 output=$2 platform=$3 version=$4 target
+    local compiler=$1 output=$2 platform=$3 version=$4 allocator=$5 target
 
-    shift 4
+    shift 5
     target=$(release_target "$platform") || return 1
 
     timeout --signal=TERM --kill-after=10s 600s \
@@ -223,6 +223,7 @@ release_compile() {
         "-Dtarget=$target" \
         "-Dcpu=$RELEASE_CPU" \
         "-Doptimize=$RELEASE_OPTIMIZE" \
+        "-Dallocator=$allocator" \
         "-Dversion=$version" \
         --prefix "$output"
 }

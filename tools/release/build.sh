@@ -169,7 +169,7 @@ main() {
     trap 'exit 143' TERM
     resolve_output "${prefix:-$RELEASE_ROOT/zig-out/release/${platform//\//-}}"
 
-    release_compile "$compiler" "$build_workspace/artifact" "$platform" "$version"
+    release_compile "$compiler" "$build_workspace/artifact" "$platform" "$version" "$RELEASE_ALLOCATOR"
 
     current_revision=$(release_git_revision)
     current_status=$(release_git_status)

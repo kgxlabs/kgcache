@@ -194,8 +194,10 @@ main() {
     compiler=$(cd "$source" && bash tools/release/zig.sh --print-path)
     cd "$source"
     export KGCACHE_TEST_ARTIFACT_DIR="$candidate_workspace/source-evidence"
-    candidate_run_phase source-unit 600s "$compiler" build test "-Dversion=$version" -Doptimize=ReleaseSafe
-    candidate_run_phase source-process 600s "$compiler" build test-integration "-Dversion=$version" -Doptimize=ReleaseSafe
+    candidate_run_phase source-unit 600s "$compiler" build test \
+        "-Dversion=$version" "-Doptimize=$RELEASE_OPTIMIZE" "-Dallocator=$RELEASE_ALLOCATOR"
+    candidate_run_phase source-process 600s "$compiler" build test-integration \
+        "-Dversion=$version" "-Doptimize=$RELEASE_OPTIMIZE" "-Dallocator=$RELEASE_ALLOCATOR"
     candidate_run_phase source-build 600s env ZIG="$compiler" bash tests/build/run.sh
     candidate_run_phase source-arm64 600s bash tools/release/build.sh --platform linux/arm64 --version "$version"
     candidate_run_phase source-proposals 300s bash tests/release/proposals.sh
@@ -219,6 +221,7 @@ main() {
         --build-arg "SOURCE_REVISION=$source_sha" \
         --build-arg SOURCE_DIRTY=false \
         --build-arg "VERSION=$version" \
+        --build-arg "ALLOCATOR=$RELEASE_ALLOCATOR" \
         --label "io.kgcache.candidate=${candidate_output##*/}" \
         --iidfile "$candidate_workspace/image-id" \
         --tag "$candidate_tag" "$source"
