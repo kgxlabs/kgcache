@@ -84,8 +84,17 @@ check_initial_release() {
     git -C "$fixture_repo" config commit.gpgsign false
     git -C "$fixture_repo" config core.hooksPath /dev/null
     git -C "$fixture_repo" switch --quiet main
+    if [[ "$fixture_name" == automatic ]]; then
+        git -C "$fixture_repo" switch --quiet -c reviewed-main-source
+        route '/repos/fixture/kgcache/rules/branches/main?per_page=100' main-merge-rules.json
+    fi
     git -C "$fixture_repo" rm --quiet .github/release-lines.json
     source=$(fixture_commit 'chore: prepare reviewed main source')
+    if [[ "$fixture_name" == automatic ]]; then
+        git -C "$fixture_repo" switch --quiet main
+        git -C "$fixture_repo" merge --quiet --no-ff reviewed-main-source -m 'chore: merge reviewed main source'
+        source=$(git -C "$fixture_repo" rev-parse HEAD)
+    fi
     fixture_pr 40 "$source" main 2026-10-20T00:00:08Z
     printf 'trusted workflow update\n' > "$fixture_repo/workflow.txt"
     workflow=$(fixture_commit 'ci: update trusted publication workflow')
@@ -249,5 +258,6 @@ check_initial_release() {
     coordinate_fixture allocate --request "$second_key" > "$result-next-allocated.json"
     jq -e --arg version "$target-rc.2" '.version == $version and .status == "admitted"' \
         "$result-next-allocated.json" > /dev/null
+    route '/repos/fixture/kgcache/rules/branches/main?per_page=100' merge-rules.json
     printf 'Passed: %s initial RC without source changes, authorization, frozen retry, artifact origin, and later backport\n' "$fixture_name"
 }
