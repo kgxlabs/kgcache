@@ -2,6 +2,8 @@ const std = @import("std");
 const semver = @import("tools/release/semver.zig");
 const package_info = @import("build.zig.zon");
 
+const AllocatorKind = enum { debug, libc, smp };
+
 // Learn more about this file here: https://ziglang.org/learn/build-system
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -13,6 +15,9 @@ pub fn build(b: *std.Build) void {
     if (!semver.isValid(version)) std.process.fatal("version must be SemVer 2.0.0", .{});
 
     build_options.addOption([]const u8, "version", version);
+    const allocator = b.option(AllocatorKind, "allocator", "Server allocator") orelse .debug;
+    build_options.addOption(AllocatorKind, "allocator", allocator);
+
     const application = b.createModule(.{
         .root_source_file = b.path("src/application.zig"),
         .target = target,

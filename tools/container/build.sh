@@ -29,7 +29,7 @@ main() {
     archive_sha=$(cat "${compiler%/*}/.verified-sha256")
     target=$(release_target "$platform")
     release_compile "$compiler" /out "$platform" "$version" \
-        --cache-dir .zig-cache/objects
+        --cache-dir .zig-cache/objects "-Dallocator=${ALLOCATOR-debug}"
     release_check_binary /out/bin/kgcache "$platform"
     sha=$(release_sha256 /out/bin/kgcache)
     jq --null-input --arg version "$version" --arg revision "$SOURCE_REVISION" \

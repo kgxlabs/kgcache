@@ -257,15 +257,23 @@ pub fn run(init: std.process.Init, logger: logging.Logger, options: Options) !vo
     var runtime_config = config;
     runtime_config.max_clients = budget.effective;
 
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
+    var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+    defer if (build_options.allocator == .debug) {
+        _ = debug_allocator.deinit();
+    };
+
+    const allocator = switch (build_options.allocator) {
+        .debug => debug_allocator.allocator(),
+        .libc => std.heap.c_allocator,
+        .smp => std.heap.smp_allocator,
+    };
 
     // Zig has already set up I/O. Restore its SIGPIPE action after worker
     // joins and socket cleanup, before Zig tears down the runtime.
     const signal_handlers = ServerSignalHandlers.install(init.io);
     defer signal_handlers.restore();
 
-    const server = Server.create(init.io, gpa.allocator(), runtime_config, logger, .{
+    const server = Server.create(init.io, allocator, runtime_config, logger, .{
         .lifecycle_hooks = lifecycle_context.lifecycleHooks(),
     }) catch |err| {
         logger.err("app: failed to create server", err, @errorReturnTrace());
