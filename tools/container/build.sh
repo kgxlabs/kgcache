@@ -28,7 +28,7 @@ main() {
     compiler=$(bash tools/release/zig.sh --print-path)
     archive_sha=$(cat "${compiler%/*}/.verified-sha256")
     target=$(release_target "$platform")
-    release_compile "$compiler" /out "$platform" "$version" \
+    release_compile "$compiler" /out "$platform" "$version" "${ALLOCATOR-$RELEASE_ALLOCATOR}" \
         --cache-dir .zig-cache/objects
     release_check_binary /out/bin/kgcache "$platform"
     sha=$(release_sha256 /out/bin/kgcache)
