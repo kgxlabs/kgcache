@@ -7,6 +7,7 @@ const Manifest = @import("persistence/manifest.zig");
 const Config = @import("config.zig");
 const cron = @import("cron.zig");
 const connection = @import("connection.zig");
+const transport = @import("connection/transport.zig");
 const ConnectionManager = connection.ConnectionManager;
 const settings = connection.settings;
 const time = @import("time.zig");
@@ -296,6 +297,13 @@ fn acceptConnections(self: *Server) anyerror!void {
             retry_delay_ms = 0;
         }
 
+        transport.enableTcpNoDelay(stream.socket.handle) catch |err| {
+            stream.close(self._io);
+            self._logger.err("server: failed to enable TCP_NODELAY on incoming connection", err, @errorReturnTrace());
+            if (slot) |*reservation| try reservation.release();
+            continue;
+        };
+
         const admission_outcome = self._connection_manager.register(stream, slot) catch |err| {
             self._logger.err(
                 "server: failed to register incoming connection",
@@ -520,15 +528,16 @@ fn expectAcceptBackoff(max_delay_ms: u32, expected_delays: []const i64) !void {
         delays_ms: []const i64,
         server: *Server,
         sleeps: usize = 0,
-        recovered: bool = false,
+        accepted_socket: ?std.Io.net.Socket = null,
 
         fn accept(userdata: ?*anyopaque, fd: std.Io.net.Socket.Handle, options: std.Io.net.Server.AcceptOptions) std.Io.net.Server.AcceptError!std.Io.net.Socket {
             const self: *@This() = @ptrCast(@alignCast(userdata.?));
-            if (self.recovered) return error.ProcessFdQuotaExceeded;
+            if (self.accepted_socket != null) return error.ProcessFdQuotaExceeded;
             std.debug.assert(self.server._connection_manager._budget.?._connections_used == 1);
             if (self.sleeps < self.delays_ms.len - 1) return error.SystemFdQuotaExceeded;
-            self.recovered = true;
-            return testing.io.vtable.netAccept(testing.io.userdata, fd, options);
+            const socket = try testing.io.vtable.netAccept(testing.io.userdata, fd, options);
+            self.accepted_socket = socket;
+            return socket;
         }
 
         fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
@@ -536,7 +545,7 @@ fn expectAcceptBackoff(max_delay_ms: u32, expected_delays: []const i64) !void {
             testing.expectEqual(.awake, timeout.duration.clock) catch unreachable;
             testing.expectEqual(self.delays_ms[self.sleeps], timeout.duration.raw.toMilliseconds()) catch unreachable;
             self.sleeps += 1;
-            if (self.recovered) return error.Canceled;
+            if (self.accepted_socket != null) return error.Canceled;
             std.debug.assert(self.server._connection_manager._budget.?._connections_used == 0);
         }
     };
@@ -565,6 +574,10 @@ fn expectAcceptBackoff(max_delay_ms: u32, expected_delays: []const i64) !void {
     try testing.expectEqual(expected_delays.len, retry.sleeps);
     try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
     try connection_testing.expectReply(client, "+PONG\r\n");
+    var no_delay: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    try testing.expectEqual(0, std.c.getsockopt(retry.accepted_socket.?.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &no_delay, &len));
+    try testing.expect(no_delay != 0);
     try server._connection_manager.deinit();
     const events = logger.recordedEvents();
     try testing.expectEqual(3, events.len);

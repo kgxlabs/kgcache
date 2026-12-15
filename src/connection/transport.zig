@@ -11,6 +11,7 @@ const native_backend: ?type = switch (builtin.os.tag) {
 pub const ReadError = Interface.ReadError;
 pub const WriteError = Interface.WriteError;
 const Backend = native_backend orelse @compileError("native transport is only implemented for Linux and macOS");
+pub const enableTcpNoDelay = Backend.enableTcpNoDelay;
 pub const readSome = Backend.readSome;
 pub const writeSome = Backend.writeSome;
 
