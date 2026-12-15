@@ -1471,6 +1471,24 @@
           "digest": "sha256:afb7d65757d5c86e4186b97e493c076ff47564fe71dcd691493e007050d81b78",
           "media_type": "application/vnd.docker.distribution.manifest.v2+json",
           "config_digest": "sha256:d1b8adcdda517b4a8651c741e3b8ed9faeadf9ed62da76e0f2daed11833492f5"
+        },
+        "verified": {
+          "passed": true,
+          "digest": "sha256:afb7d65757d5c86e4186b97e493c076ff47564fe71dcd691493e007050d81b78",
+          "image_id": "sha256:d1b8adcdda517b4a8651c741e3b8ed9faeadf9ed62da76e0f2daed11833492f5",
+          "engine_id": "f5c8a4f0-e844-4a68-8e0e-aef6d6f4d520",
+          "image_absent_before_pull": true,
+          "native_amd64": true,
+          "synthetic": false,
+          "verification_run": {
+            "id": "49615513012",
+            "attempt": "1",
+            "workflow_ref": "kgxlabs/kgcache/.github/workflows/release.yml@refs/heads/release/0.2.0-rc.3",
+            "workflow_sha": "dab52c6854ba6b9b56739dccdab0e1c101c10cd0"
+          },
+          "candidate_sha256": "2a7d4ab2e189c44122528c6c4d5ab6cadd88e107a6d1e0a5ce093063402c9a07",
+          "service_sha256": "c903d97e99dc606c38fb6f15de5eddf106bd19ecdebd7e69fe077451f2a7c1d9",
+          "request_key": "164314edd25246aa74c3060935b8156bbbd3218b55ff27e382d325edf91d042c"
         }
       }
     }
