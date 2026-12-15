@@ -47,7 +47,8 @@ test "execute ping command" {
     );
     var data_store = memory_store.store();
     defer data_store.deinit();
-    var client_state: Commander.ClientState = .{};
+    var client_state = Commander.ClientState.init(.detached);
+    defer client_state.deinit();
 
     var result = try command.execute(testing.io, &data_store, &client_state);
     defer result.deinit();

@@ -67,6 +67,19 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(execution_guard orelse &run_unit_tests.step);
 
+    // SIGPIPE tests change process-wide signal actions and write to closed sockets.
+    const sigpipe_tests = b.addTest(.{
+        .name = "application-sigpipe-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/application_sigpipe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    sigpipe_tests.root_module.addImport("application", application);
+    test_step.dependOn(execution_guard orelse &b.addRunArtifact(sigpipe_tests).step);
+
     const integration_runner = b.addExecutable(.{
         .name = "kgcache-integration",
         .root_module = b.createModule(.{

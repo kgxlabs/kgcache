@@ -2,10 +2,11 @@ const std = @import("std");
 const support = @import("server_process");
 const resp_client = @import("../harness/resp_client.zig");
 
-const value_len = 16 * 1024 * 1024;
+const value_len = 512 * 1024;
 const ping = "*1\r\n$4\r\nPING\r\n";
 const dbsize = "*1\r\n$6\r\nDBSIZE\r\n";
-const get_then_del = "*2\r\n$3\r\nGET\r\n$5\r\nfruit\r\n*2\r\n$3\r\nDEL\r\n$5\r\nfruit\r\n";
+const get = "*2\r\n$3\r\nGET\r\n$5\r\nfruit\r\n";
+const del = "*2\r\n$3\r\nDEL\r\n$5\r\nfruit\r\n";
 
 pub fn run(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8, artifact_dir: ?[]const u8) !void {
     std.log.info("integration: slow reader, peer reset, and blocked writer shutdown started", .{});
@@ -22,8 +23,8 @@ fn checkTransport(io: std.Io, allocator: std.mem.Allocator, executable_path: []c
     defer server.destroy();
     errdefer server.failed = true;
 
-    // Seed through AOF replay, whose limit profile permits a value larger than
-    // a network request. One reply must exceed the socket's local send space.
+    // Seed a value whose encoded reply fits the 1 MiB session limit.
+    // A pipeline of replies will exceed the socket's local send space.
     {
         var dir = try std.Io.Dir.cwd().openDir(io, server.data_dir, .{});
         defer dir.close(io);
@@ -52,7 +53,8 @@ fn checkTransport(io: std.Io, allocator: std.mem.Allocator, executable_path: []c
     defer observer.close(io);
 
     var writer = slow.writer(io, &.{});
-    try writer.interface.writeAll(get_then_del);
+    for (0..32) |_| try writer.interface.writeAll(get);
+    try writer.interface.writeAll(del);
     try writer.interface.flush();
     var header_buffer: [32]u8 = undefined;
     const expected_header = try std.fmt.bufPrint(&header_buffer, "${d}\r\n", .{value_len});
@@ -61,7 +63,7 @@ fn checkTransport(io: std.Io, allocator: std.mem.Allocator, executable_path: []c
     if (!std.mem.eql(u8, expected_header, reply_header[0..expected_header.len])) return error.UnexpectedReply;
 
     // Leave the body unread. The observer still gets storage and writes replies,
-    // while the slow client's later DEL stays behind its unfinished GET reply.
+    // while the slow client's later DEL stays behind its unfinished GET replies.
     try resp_client.sendAndExpect(io, server, observer.socket.handle, ping, "+PONG\r\n");
     try resp_client.sendAndExpect(io, server, observer.socket.handle, dbsize, ":1\r\n");
 

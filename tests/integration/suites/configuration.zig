@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const support = @import("server_process");
 const resp_client = @import("../harness/resp_client.zig");
 
@@ -17,8 +18,66 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8
         }
     }
     try checkCliOverrides(io, allocator, executable_path, artifact_dir);
+    try checkClientLimits(io, allocator, executable_path, artifact_dir);
 
     std.log.info("integration: config names and persistence paths passed", .{});
+}
+
+fn checkClientLimits(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8, artifact_dir: ?[]const u8) !void {
+    // Exercise each shared limit with multiple workers and no test settings.
+    const Case = struct {
+        args: []const []const u8,
+        reply: []const u8 = "-ERR max number of clients reached\r\n",
+        clients: usize = 1,
+        hard_limit: ?[]const u8 = null,
+    };
+    const set_limits = "ulimit -Sn 24 && ulimit -Hn \"$1\" && shift && exec \"$@\"";
+    for ([_]Case{
+        .{ .args = &.{ "--maxclients", "1" } },
+        .{ .args = &.{ "--client-buffer-memory-limit", "2047" }, .reply = "-ERR server at capacity\r\n" },
+        .{ .args = &.{ "--maxclients", "32" }, .clients = 32, .hard_limit = "80" },
+        .{ .args = &.{ "--maxclients", "32" }, .clients = if (builtin.os.tag == .macos) 4 else 2, .hard_limit = "42" },
+    }) |case| {
+        const server = try support.ServerProcess.create(io, allocator, executable_path, .{
+            .extra_config = "maxclients 2\nthreads 2\n",
+            .extra_args = case.args,
+            .launch_prefix = if (case.hard_limit) |hard| &.{ "/bin/sh", "-c", set_limits, "sh", hard } else &.{},
+            .artifact_dir = artifact_dir,
+        });
+        defer server.destroy();
+        errdefer server.failed = true;
+
+        var clients: std.ArrayList(std.Io.net.Stream) = .empty;
+        defer {
+            for (clients.items) |client| client.close(io);
+            clients.deinit(allocator);
+        }
+        const ping = "*1\r\n$4\r\nPING\r\n";
+        try clients.ensureTotalCapacity(allocator, case.clients);
+        for (0..case.clients) |_| {
+            const client = try server.address.?.connect(io, .{ .mode = .stream });
+            clients.appendAssumeCapacity(client);
+            try resp_client.sendAndExpect(io, server, client.socket.handle, ping, "+PONG\r\n");
+        }
+
+        const refused = try server.address.?.connect(io, .{ .mode = .stream });
+        defer refused.close(io);
+        var buffer: [64]u8 = undefined;
+        const reply = buffer[0..case.reply.len];
+        try server.readExact(refused.socket.handle, reply);
+        try std.testing.expectEqualStrings(case.reply, reply);
+        try std.testing.expectError(error.PrematureReplyEnd, server.readExact(refused.socket.handle, buffer[0..1]));
+        const fd = clients.items[0].socket.handle;
+        if (case.hard_limit != null) {
+            try resp_client.sendAndExpect(io, server, fd, "*1\r\n$4\r\nSAVE\r\n", "+OK\r\n");
+        }
+        try resp_client.sendAndExpect(io, server, fd, ping, "+PONG\r\n");
+        try server.stop();
+        if (case.hard_limit != null) {
+            const warnings = std.mem.count(u8, server.stdout.bytes(), "[warn] app: open-file budget");
+            try std.testing.expectEqual(@intFromBool(case.clients < 32), warnings);
+        }
+    }
 }
 
 fn checkListenerOverrides(io: std.Io, allocator: std.mem.Allocator, executable_path: []const u8, artifact_dir: ?[]const u8) !void {

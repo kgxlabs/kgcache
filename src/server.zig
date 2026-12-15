@@ -8,11 +8,13 @@ const Config = @import("config.zig");
 const cron = @import("cron.zig");
 const connection = @import("connection.zig");
 const ConnectionManager = connection.ConnectionManager;
+const settings = connection.settings;
 const time = @import("time.zig");
 const logging = @import("logger.zig");
 const persistence_drain = @import("persistence/drain.zig");
 const lifecycle = @import("lifecycle.zig");
 const LifecycleHooks = lifecycle.LifecycleHooks;
+const Lock = @import("lock.zig");
 
 const Server = @This();
 
@@ -23,6 +25,11 @@ pub const Options = struct {
 pub const StopReason = enum {
     clean_signal,
     cleanup,
+};
+
+const RunOutcome = union(enum) {
+    accept: anyerror!void,
+    worker_failure: anyerror!void,
 };
 
 _io: std.Io,
@@ -45,6 +52,11 @@ _data_storages: []storage.Interface,
 _mem_store: store.MemoryStore,
 _store: store.Store,
 _connection_manager: ConnectionManager,
+_refusal_counters: ConnectionManager.RefusalCounters,
+// Retained through manager cleanup, including callbacks from draining workers.
+_worker_failure_lock: Lock,
+_worker_failure_event: std.Io.Event = .unset,
+_worker_failure: ?anyerror = null,
 
 _listener: ?std.Io.net.Server = null,
 _cron_stop_requested: std.atomic.Value(bool) = .init(false),
@@ -59,6 +71,8 @@ _cron_thread: ?std.Thread = null,
 // corruption. Heap allocation gives `self` a permanent address before any
 // self-referential field is built.
 pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: logging.Logger, options: Options) !*Server {
+    if (config.max_fd_backoff_ms == 0) return error.InvalidValue;
+    const capacity_settings = try settings.general(config);
     const self = try allocator.create(Server);
     errdefer allocator.destroy(self);
 
@@ -78,9 +92,13 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
     self._logger = logger;
     self._lifecycle_hooks = options.lifecycle_hooks;
     self._listener = null;
+    self._refusal_counters = .{};
     self._cron_stop_requested = .init(false);
     self._cron_thread = null;
     self._aof = null;
+    self._worker_failure_lock = .init(io);
+    self._worker_failure_event = .unset;
+    self._worker_failure = null;
 
     self._default_storages = try allocator.alloc(storage.DefaultStorage, num_databases);
     for (self._default_storages) |*s| s.* = storage.DefaultStorage.init(io, allocator);
@@ -141,13 +159,17 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
         maybe_aof_journal,
     );
     self._store = self._mem_store.store();
-    self._connection_manager = ConnectionManager.init(
-        io,
-        allocator,
-        logger,
-        &self._store,
-        config.connection_buffer_size,
-    );
+    self._connection_manager = try ConnectionManager.init(.{ .with_runtime_config = .{
+        .params = .{
+            .io = io,
+            .allocator = allocator,
+            .logger = logger,
+            .data_store = &self._store,
+            .failure_handler = .{ .context = self, .notify = reportWorkerFailure },
+            .connection_buffer_size = config.connection_buffer_size,
+        },
+        .options = .{ .capacity_settings = capacity_settings },
+    } });
     errdefer self._connection_manager.deinit() catch |err| {
         logger.err("server: failed to deinitialize connection manager after startup failure", err, @errorReturnTrace());
     };
@@ -192,6 +214,8 @@ pub fn run(self: *Server) !void {
     try self.startCron();
     defer self.stopCron();
 
+    try self._connection_manager.start(self._config.threads);
+
     var log_buffer: [96]u8 = undefined;
     const started_message = std.fmt.bufPrint(
         &log_buffer,
@@ -205,10 +229,86 @@ pub fn run(self: *Server) !void {
         try hooks.notifyReady(self._listener.?.socket.address);
     }
 
+    // This will shutdown the server if a failure occurs in a worker meaning it will shutdown all healthy workers too.
+    // TODO: investigate the recovery paths (and how other people handle this scenarios) tracked here: https://github.com/kgxlabs/kgcache/issues/290
+    var results: [2]RunOutcome = undefined;
+    var select = std.Io.Select(RunOutcome).init(self._io, &results);
+    defer select.cancelDiscard();
+
+    try select.concurrent(.worker_failure, waitForWorkerFailure, .{self});
+    try select.concurrent(.accept, acceptConnections, .{self});
+
+    // Cancel and join the accept task before closing its listener.
+    return switch (try select.await()) {
+        .accept, .worker_failure => |result| result,
+    };
+}
+
+fn reportWorkerFailure(context: *anyopaque, _: ConnectionManager.WorkerId, err: anyerror) void {
+    const self: *Server = @ptrCast(@alignCast(context));
+    {
+        var tx = self._worker_failure_lock.beginUncancelable();
+        defer tx.end();
+        if (self._worker_failure == null) self._worker_failure = err;
+    }
+    self._worker_failure_event.set(self._io);
+}
+
+// Cancellation lets normal shutdown join this task without a worker failure.
+fn waitForWorkerFailure(self: *Server) anyerror!void {
+    try self._worker_failure_event.wait(self._io);
+    var tx = self._worker_failure_lock.beginUncancelable();
+    defer tx.end();
+
+    return self._worker_failure.?;
+}
+
+fn acceptConnections(self: *Server) anyerror!void {
+    const max_delay_ms = self._config.max_fd_backoff_ms;
+    var retry_delay_ms: u32 = 0;
+
     while (true) {
-        const client_stream = try self._listener.?.accept(self._io);
-        try self._connection_manager.start(client_stream);
-        try self._connection_manager.reapFinished();
+        var slot = self._connection_manager.reserveClientSlot();
+        const stream = self._listener.?.accept(self._io) catch |err| {
+            if (slot) |*reservation| try reservation.release();
+
+            switch (err) {
+                error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                    if (retry_delay_ms == 0) {
+                        self._logger.warn(switch (err) {
+                            error.ProcessFdQuotaExceeded => "server: accept paused at the process file descriptor limit",
+                            else => "server: accept paused at the system file descriptor limit",
+                        });
+                        retry_delay_ms = @min(50, max_delay_ms);
+                    } else {
+                        retry_delay_ms = @min(retry_delay_ms *| 2, max_delay_ms);
+                    }
+
+                    try self._io.sleep(.fromMilliseconds(retry_delay_ms), .awake);
+                    continue;
+                },
+                else => return err,
+            }
+        };
+
+        if (retry_delay_ms != 0) {
+            self._logger.info("server: accept recovered from file descriptor exhaustion");
+            retry_delay_ms = 0;
+        }
+
+        const admission_outcome = self._connection_manager.register(stream, slot) catch |err| {
+            self._logger.err(
+                "server: failed to register incoming connection",
+                err,
+                @errorReturnTrace(),
+            );
+            continue;
+        };
+
+        switch (admission_outcome) {
+            .accepted => {},
+            .refused => |reason| self._refusal_counters.record(reason),
+        }
     }
 }
 
@@ -224,6 +324,7 @@ pub fn destroy(self: *Server, reason: StopReason) anyerror!void {
 
     var cleanup_error: ?anyerror = null;
     self._connection_manager.deinit() catch |err| {
+        if (!self._connection_manager.isClosed()) return err;
         cleanup_error = err;
     };
 
@@ -331,6 +432,7 @@ fn startCron(self: *Server) !void {
         &self._store,
         aof_journal,
         self._config,
+        &self._refusal_counters,
         &self._cron_stop_requested,
     });
 }
@@ -403,4 +505,70 @@ test "ready hook failure returns the source error and stops cron before cleanup"
     needs_destroy = false;
     try server.destroy(.cleanup);
     try testing.expectEqual(@as(usize, 1), observer.drain_count);
+}
+
+test "accept releases its slot during descriptor backoff and resets the delay on recovery" {
+    try expectAcceptBackoff(Config.default().max_fd_backoff_ms, &.{ 50, 100, 200, 400, 800, 1000, 1000, 50 });
+    try expectAcceptBackoff(125, &.{ 50, 100, 125, 125, 50 });
+    try expectAcceptBackoff(20, &.{ 20, 20, 20 });
+}
+
+fn expectAcceptBackoff(max_delay_ms: u32, expected_delays: []const i64) !void {
+    const testing = std.testing;
+    const connection_testing = @import("connection/testing.zig");
+    const Retry = struct {
+        delays_ms: []const i64,
+        server: *Server,
+        sleeps: usize = 0,
+        recovered: bool = false,
+
+        fn accept(userdata: ?*anyopaque, fd: std.Io.net.Socket.Handle, options: std.Io.net.Server.AcceptOptions) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (self.recovered) return error.ProcessFdQuotaExceeded;
+            std.debug.assert(self.server._connection_manager._budget.?._connections_used == 1);
+            if (self.sleeps < self.delays_ms.len - 1) return error.SystemFdQuotaExceeded;
+            self.recovered = true;
+            return testing.io.vtable.netAccept(testing.io.userdata, fd, options);
+        }
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            testing.expectEqual(.awake, timeout.duration.clock) catch unreachable;
+            testing.expectEqual(self.delays_ms[self.sleeps], timeout.duration.raw.toMilliseconds()) catch unreachable;
+            self.sleeps += 1;
+            if (self.recovered) return error.Canceled;
+            std.debug.assert(self.server._connection_manager._budget.?._connections_used == 0);
+        }
+    };
+    var logger = logging.TestLogger.init();
+    const server = try Server.create(testing.io, testing.allocator, .{
+        .threads = 1,
+        .max_clients = 1,
+        .max_fd_backoff_ms = max_delay_ms,
+    }, logger.logger(), .{});
+    defer server.destroy(.cleanup) catch unreachable;
+    try server._connection_manager.start(1);
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    server._listener = try address.listen(testing.io, .{});
+    defer server._listener.?.deinit(testing.io);
+    const client = try server._listener.?.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer client.close(testing.io);
+    var vtable = testing.io.vtable.*;
+    vtable.netAccept = Retry.accept;
+    vtable.sleep = Retry.sleep;
+    var retry: Retry = .{ .server = server, .delays_ms = expected_delays };
+    {
+        server._io = .{ .userdata = &retry, .vtable = &vtable };
+        defer server._io = testing.io;
+        try testing.expectError(error.Canceled, server.acceptConnections());
+    }
+    try testing.expectEqual(expected_delays.len, retry.sleeps);
+    try connection_testing.send(client, "*1\r\n$4\r\nPING\r\n");
+    try connection_testing.expectReply(client, "+PONG\r\n");
+    try server._connection_manager.deinit();
+    const events = logger.recordedEvents();
+    try testing.expectEqual(3, events.len);
+    try testing.expectEqualStrings("server: accept paused at the system file descriptor limit", events[0].message());
+    try testing.expectEqualStrings("server: accept recovered from file descriptor exhaustion", events[1].message());
+    try testing.expectEqualStrings("server: accept paused at the process file descriptor limit", events[2].message());
 }

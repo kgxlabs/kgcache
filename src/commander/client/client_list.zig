@@ -18,7 +18,7 @@ const vtable: Commander.VTable = .{ .execute = execute, .deinit = deinit };
 
 fn execute(ptr: *anyopaque, io: std.Io, _: *store.Store, state: *Commander.ClientState) anyerror!Commander.Result {
     const self: *ClientList = @ptrCast(@alignCast(ptr));
-    const context = state.connection_context orelse return error.MissingConnectionContext;
+    _ = try state.connectionId();
 
     const arena = try self.allocator.create(std.heap.ArenaAllocator);
     arena.* = std.heap.ArenaAllocator.init(self.allocator);
@@ -27,10 +27,10 @@ fn execute(ptr: *anyopaque, io: std.Io, _: *store.Store, state: *Commander.Clien
         self.allocator.destroy(arena);
     }
 
-    var snapshots = try context.snapshotLive(io, arena.allocator());
+    var snapshots = try state.snapshotLive(io, arena.allocator());
     defer snapshots.deinit();
-    std.mem.sort(connection.ConnectionContext.Snapshot, snapshots.items, {}, struct {
-        fn lessThan(_: void, left: connection.ConnectionContext.Snapshot, right: connection.ConnectionContext.Snapshot) bool {
+    std.mem.sort(connection.ClientState.Snapshot, snapshots.items, {}, struct {
+        fn lessThan(_: void, left: connection.ClientState.Snapshot, right: connection.ClientState.Snapshot) bool {
             return left.id < right.id;
         }
     }.lessThan);

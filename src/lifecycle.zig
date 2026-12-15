@@ -4,7 +4,7 @@ const std = @import("std");
 pub const LifecycleHooks = struct {
     // Borrowed through run and destroy. Retain with an unresolved Server.
     context: *anyopaque,
-    // After bind and cron startup. Source errors fail run unchanged.
+    // After bind, cron startup, and successful worker startup. Source errors fail run unchanged.
     on_ready: ?*const fn (*anyopaque, std.Io.net.IpAddress) anyerror!void = null,
     // Once per destroy, after cron and workers join, before the initial drain.
     // Includes empty drains. Uses the shared deadline. Cannot veto cleanup.

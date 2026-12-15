@@ -17,7 +17,7 @@ operation, use [Develop](../develop/README.md) and [Operate](../operate/README.m
 
 | Guide | What you will learn |
 | --- | --- |
-| [Architecture](architecture.md) | Request flow, memory ownership, workers, and startup |
+| [Architecture](architecture.md) | I/O multiplexing, worker event loops, request flow, memory ownership, and startup |
 | [Errors and logging](errors.md) | Where errors are reported and how traces are consumed |
 | [Expiration](expiration.md) | TTL sampling, locking, metadata, and memory cost |
 | [Persistence lifecycle](persistence.md) | Shared claims, child ownership, and shutdown ordering |

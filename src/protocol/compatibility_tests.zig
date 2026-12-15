@@ -1,7 +1,8 @@
 const std = @import("std");
 const commander = @import("../commander.zig");
 const MockStore = @import("../store/mock_store.zig");
-const ClientState = @import("../connection.zig").ClientState;
+const connection = @import("../connection.zig");
+const ClientState = connection.ClientState;
 const AofEncoder = @import("../codec/aof_encoder.zig");
 const Journal = @import("../persistence/journal_interface.zig");
 const protocol = @import("../protocol.zig");
@@ -22,13 +23,14 @@ test "command and metadata fixtures keep exact replies in both protocols" {
         mock.num_databases_result = 16;
         var data_store = mock.store();
         for ([_]protocol.Resp{ protocol.Resp2.resp(), protocol.Resp3.resp() }) |selected| {
-            var state = ClientState.init();
-            state.resp = selected;
+            var state = ClientState.init(.detached);
+            defer state.deinit();
+            state.selectResp(selected);
             var result = try command.execute(testing.io, &data_store, &state);
             defer result.deinit();
             var buffer: [4096]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
-            try state.resp.writeReply(&writer, result.value);
+            try state.resp().writeReply(&writer, result.value);
             try writer.flush();
             try testing.expectEqualStrings(fixture.replyFor(@intFromEnum(selected.version())), writer.buffered());
         }
@@ -53,7 +55,8 @@ test "captured AOF mutation bytes preserve SELECT tracking and binary arguments"
     var memory_store = MemoryStore.init(testing.allocator, &storages, kgc.snapshot(), null);
     var data_store = memory_store.store();
     defer data_store.deinit();
-    var state = ClientState.init();
+    var state = ClientState.init(.detached);
+    defer state.deinit();
     var encoder = AofEncoder.init();
     const cases = [_]struct { event: Journal.WriteEvent, expected: []const u8 }{
         .{ .event = .{ .put = .{ .db_index = 0, .key = "fruit", .value = .{ .string = "apple" }, .expires_at = null } }, .expected = @embedFile("fixtures/aof-first-set.aof") },
@@ -73,7 +76,7 @@ test "captured AOF mutation bytes preserve SELECT tracking and binary arguments"
             .limits = protocol.request_decoder.aof_limits,
         });
         try testing.expectEqual(case.expected.len, replayed.complete);
-        try testing.expectEqual(encoded.db_index, state.db_index);
+        try testing.expectEqual(encoded.db_index, state.dbIndex());
         switch (case.event) {
             .put => |put| {
                 var actual = try data_store.get(put.key, put.db_index);

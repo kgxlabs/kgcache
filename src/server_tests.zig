@@ -1,4 +1,5 @@
 const std = @import("std");
+const connection_testing = @import("connection/testing.zig");
 const storage = @import("storage.zig");
 const store = @import("store.zig");
 const object = @import("object.zig");
@@ -92,79 +93,6 @@ const BlockingStore = struct {
         const self: *BlockingStore = @ptrCast(@alignCast(ptr));
         self.deinit_called.store(true, .release);
         self.inner.deinit();
-    }
-};
-
-const BlockingCommandIo = struct {
-    base_io: std.Io,
-    request_sent: std.atomic.Value(bool) = .init(false),
-    shutdown_calls: std.atomic.Value(usize) = .init(0),
-    close_calls: std.atomic.Value(usize) = .init(0),
-    shutdown_called: std.Io.Event = .unset,
-    vtable: std.Io.VTable = undefined,
-
-    const request = "*1\r\n$6\r\nDBSIZE\r\n";
-
-    fn io(self: *BlockingCommandIo) std.Io {
-        self.vtable = self.base_io.vtable.*;
-        self.vtable.netRead = netRead;
-        self.vtable.netWrite = netWrite;
-        self.vtable.netClose = netClose;
-        self.vtable.netShutdown = netShutdown;
-        self.vtable.now = now;
-        return .{ .userdata = self, .vtable = &self.vtable };
-    }
-
-    fn stream() std.Io.net.Stream {
-        return .{ .socket = .{ .handle = 1, .address = .{ .ip4 = .loopback(40000) } } };
-    }
-
-    fn localEndpoint(_: std.Io, _: std.Io.net.Socket.Handle) anyerror!std.Io.net.IpAddress {
-        return .{ .ip4 = .loopback(6379) };
-    }
-
-    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        return self.base_io.vtable.now(self.base_io.userdata, clock);
-    }
-
-    fn netRead(
-        userdata: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        data: [][]u8,
-    ) std.Io.net.Stream.Reader.Error!usize {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        if (self.request_sent.swap(true, .acq_rel)) return 0;
-        @memcpy(data[0][0..request.len], request);
-        return request.len;
-    }
-
-    fn netWrite(
-        _: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        header: []const u8,
-        data: []const []const u8,
-        splat: usize,
-    ) std.Io.net.Stream.Writer.Error!usize {
-        var bytes_written = header.len;
-        for (data[0 .. data.len - 1]) |part| bytes_written += part.len;
-        if (splat > 0) bytes_written += data[data.len - 1].len * splat;
-        return bytes_written;
-    }
-
-    fn netShutdown(
-        userdata: ?*anyopaque,
-        _: std.Io.net.Socket.Handle,
-        _: std.Io.net.ShutdownHow,
-    ) std.Io.net.ShutdownError!void {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        _ = self.shutdown_calls.fetchAdd(1, .acq_rel);
-        self.shutdown_called.set(self.base_io);
-    }
-
-    fn netClose(userdata: ?*anyopaque, handles: []const std.Io.net.Socket.Handle) void {
-        const self: *BlockingCommandIo = @ptrCast(@alignCast(userdata));
-        _ = self.close_calls.fetchAdd(handles.len, .acq_rel);
     }
 };
 
@@ -325,11 +253,12 @@ test "server destroy keeps Store alive until a connection command finishes" {
     server._store = blocking_store.interface();
     defer blocking_store.release_command.set(testing.io);
 
-    var connection_io: BlockingCommandIo = .{ .base_io = testing.io };
-    server._connection_manager._io = connection_io.io();
-    server._connection_manager._local_endpoint = BlockingCommandIo.localEndpoint;
-    try server._connection_manager.start(BlockingCommandIo.stream());
-    blocking_store.command_entered.waitUncancelable(testing.io);
+    try server._connection_manager.start(1);
+    const worker = server._connection_manager._workers.items[0];
+    const client = try connection_testing.connect(&server._connection_manager);
+    defer client.close(testing.io);
+    try connection_testing.send(client, "*1\r\n$6\r\nDBSIZE\r\n");
+    try blocking_store.command_entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
 
     const DestroyContext = struct {
         server: *Server,
@@ -344,17 +273,24 @@ test "server destroy keeps Store alive until a connection command finishes" {
     var destroy_context: DestroyContext = .{ .server = server };
     const destroy_thread = try std.Thread.spawn(.{}, DestroyContext.run, .{&destroy_context});
 
-    connection_io.shutdown_called.waitUncancelable(testing.io);
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(3));
+    var stop_observed = false;
+    while (std.Io.Clock.awake.now(testing.io).nanoseconds < deadline.nanoseconds) {
+        if (worker._admission.lifecycle() == .stopping) {
+            stop_observed = true;
+            break;
+        }
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch break;
+    }
     const store_was_alive_during_command = !blocking_store.deinit_called.load(.acquire);
     blocking_store.release_command.set(testing.io);
     destroy_thread.join();
     server_destroyed = true;
 
+    try testing.expect(stop_observed);
     try testing.expect(store_was_alive_during_command);
     try testing.expect(blocking_store.deinit_called.load(.acquire));
     try testing.expectEqual(null, destroy_context.result);
-    try testing.expectEqual(1, connection_io.shutdown_calls.load(.acquire));
-    try testing.expectEqual(1, connection_io.close_calls.load(.acquire));
 }
 
 fn writeKgcSnapshotWithFooBar(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
@@ -725,6 +661,7 @@ test "writes survive a simulated restart" {
 test "servers keep separate hook contexts through run failure and destroy" {
     const testing = std.testing;
     const Context = struct {
+        server: *Server = undefined,
         ready_count: usize = 0,
         drain_count: usize = 0,
 
@@ -732,6 +669,10 @@ test "servers keep separate hook contexts through run failure and destroy" {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.ready_count += 1;
             try testing.expect(address.getPort() != 0);
+            try testing.expectEqual(self.server._config.threads, self.server._connection_manager._workers.items.len);
+            for (self.server._connection_manager._workers.items) |worker| {
+                try testing.expectEqual(.running, worker._admission.lifecycle());
+            }
             return error.TestReadyFailure;
         }
 
@@ -753,6 +694,8 @@ test "servers keep separate hook contexts through run failure and destroy" {
     });
     var b_live = true;
     defer if (b_live) b.destroy(.cleanup) catch unreachable;
+    first.server = a;
+    second.server = b;
     try testing.expectError(error.TestReadyFailure, a.run());
     try testing.expectEqual(@as(usize, 1), first.ready_count);
     try testing.expectEqual(@as(usize, 0), second.ready_count);
@@ -767,6 +710,39 @@ test "servers keep separate hook contexts through run failure and destroy" {
     try testing.expectEqual(@as(usize, 1), second.drain_count);
     try testing.expectEqual(@as(usize, 1), first.ready_count);
     try testing.expectEqual(@as(usize, 1), first.drain_count);
+}
+
+test "worker startup failure rolls back the pool without announcing readiness" {
+    const testing = std.testing;
+    const ClientWorker = @import("connection/worker.zig");
+    const Context = struct {
+        ready_count: usize = 0,
+
+        fn ready(ptr: *anyopaque, _: std.Io.net.IpAddress) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.ready_count += 1;
+        }
+
+        fn spawn(worker: *ClientWorker) std.Thread.SpawnError!std.Thread {
+            if (worker.id() == 1) return error.ThreadQuotaExceeded;
+            return std.Thread.spawn(.{}, ClientWorker.threadMain, .{worker});
+        }
+    };
+    var context: Context = .{};
+    var logger = logging.TestLogger.init();
+    const server = try Server.create(testing.io, testing.allocator, .{ .port = 0, .threads = 2 }, logger.logger(), .{
+        .lifecycle_hooks = .{ .context = &context, .on_ready = Context.ready },
+    });
+    defer server.destroy(.cleanup) catch unreachable;
+    server._connection_manager._spawn_worker = Context.spawn;
+    try testing.expectError(error.ThreadQuotaExceeded, server.run());
+    try testing.expectEqual(0, context.ready_count);
+    try testing.expectEqual(0, server._connection_manager._workers.items.len);
+    try testing.expectEqual(0, server._connection_manager._worker_selector._workers.items.len);
+    try testing.expect(server._cron_thread == null);
+    for (logger.recordedEvents()) |event| {
+        try testing.expect(!std.mem.startsWith(u8, event.message(), "server: started"));
+    }
 }
 
 test "server without hooks binds, starts cron, and cleans up after accept failure" {
@@ -797,4 +773,71 @@ test "server without hooks binds, starts cron, and cleans up after accept failur
     try testing.expect(accept.cron_started);
     try testing.expect(server._cron_thread == null);
     try testing.expectEqual(@as(c_int, -1), std.c.fcntl(listener.handle, std.posix.F.GETFD));
+}
+
+test "worker failure cancels an idle accept and returns its source error" {
+    const testing = std.testing;
+    const ClientWorker = @import("connection/worker.zig");
+    const Poller = @import("connection/poller.zig");
+    const Context = struct {
+        var active: *@This() = undefined;
+
+        accepting: std.Io.Event = .unset,
+        poller_vtable: Poller.Interface.VTable = undefined,
+
+        fn spawn(worker: *ClientWorker) std.Thread.SpawnError!std.Thread {
+            active.poller_vtable = worker._poller.vtable.*;
+            active.poller_vtable.wait = failWait;
+            worker._poller.vtable = &active.poller_vtable;
+            return std.Thread.spawn(.{}, ClientWorker.threadMain, .{worker});
+        }
+
+        fn failWait(_: *anyopaque, _: *Poller.Interface.EventBuffer, _: ?time.DurationMs) ![]Poller.Interface.Event {
+            try active.accepting.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            return error.TestWorkerWaitFailed;
+        }
+
+        fn accept(userdata: ?*anyopaque, handle: std.Io.net.Socket.Handle, options: std.Io.net.Server.AcceptOptions) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+            active.accepting.set(testing.io);
+            return testing.io.vtable.netAccept(userdata, handle, options);
+        }
+
+        fn timeout() anyerror!void {
+            try std.Io.sleep(testing.io, .fromSeconds(5), .awake);
+            return error.TestServerTimedOut;
+        }
+    };
+    var context: Context = .{};
+    Context.active = &context;
+    var logger = logging.TestLogger.init();
+    const server = try Server.create(testing.io, testing.allocator, .{ .port = 0, .threads = 1 }, logger.logger(), .{});
+    defer server.destroy(.cleanup) catch unreachable;
+    server._connection_manager._spawn_worker = Context.spawn;
+    var vtable = testing.io.vtable.*;
+    vtable.netAccept = Context.accept;
+    server._io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+
+    const Outcome = union(enum) { server: anyerror!void, timeout: anyerror!void };
+    var results: [2]Outcome = undefined;
+    var select = std.Io.Select(Outcome).init(testing.io, &results);
+    defer select.cancelDiscard();
+    try select.concurrent(.server, Server.run, .{server});
+    try select.concurrent(.timeout, Context.timeout, .{});
+    switch (try select.await()) {
+        .server => |result| try testing.expectError(error.TestWorkerWaitFailed, result),
+        .timeout => |result| try result,
+    }
+    select.cancelDiscard();
+    server._connection_manager._workers.items[0].join();
+    try testing.expect(server._cron_thread == null);
+    const listener = server._listener.?.socket;
+    try testing.expectEqual(@as(c_int, -1), std.c.fcntl(listener.handle, std.posix.F.GETFD));
+    var errors: usize = 0;
+    for (logger.recordedEvents()) |event| {
+        if (event.kind != .err) continue;
+        errors += 1;
+        try testing.expectEqual(error.TestWorkerWaitFailed, event.source.?);
+        try testing.expect(event.has_trace);
+    }
+    try testing.expectEqual(1, errors);
 }

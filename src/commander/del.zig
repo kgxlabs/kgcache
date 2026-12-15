@@ -27,7 +27,7 @@ fn execute(
     var removed: i64 = 0;
     for (self.arguments) |argument| {
         const key = argument;
-        const result = try data_store.remove(key, client_state.db_index);
+        const result = try data_store.remove(key, client_state.dbIndex());
         if (result.outcome == .applied) removed += 1;
     }
 

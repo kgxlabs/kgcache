@@ -13,6 +13,7 @@ original failure and its data.
 | Unknown directive or flag | Use a name from the [configuration reference](../reference/configuration.md). Redis config files can include unsupported settings. |
 | Invalid value or malformed line | Check numeric ranges, required values, file quoting, and trailing text. There are no inline comments. |
 | Address already in use | Check which service owns the port. Pick another port and use it in clients and health probes too. |
+| `InsufficientFileDescriptors` | The open-file limit leaves no room for a client after the server reserve. Check the service's open-file limits and worker count. |
 | Data path or permission failure | Create `dir`, resolve it from the process working directory, and check the server identity's permissions. |
 | AOF replay failure | Copy the complete AOF directory before changing settings. Check the recovery boundary below. |
 
@@ -33,6 +34,19 @@ can remain enabled. Check the exact [tested versions](../reference/compatibility
 For Docker, distinguish the published host port from the port inside the
 container. Applications in the same Compose network use `kgcache:6379`.
 Host examples use `127.0.0.1:6379`.
+
+If new clients receive `-ERR max number of clients reached`, the server has
+reached its effective client cap. If kgcache reduced the cap at startup, it
+logged an `open-file budget` warning. Check `requested`, `effective`, and
+`raise_error` in the warning, then check the service's soft and hard
+open-file limits. On macOS, also check `sysctl kern.maxfilesperproc`.
+
+An `accept paused` warning means the OS could not supply a descriptor for a
+new socket. The listener warns once per episode. Check the server's open
+descriptors for a process-limit warning, or host-wide descriptor use for a
+system-limit warning. Workers continue serving existing clients during retries.
+The next successful accept logs `accept recovered`. The retry cap defaults to
+1000 ms. See [file descriptor limits](../reference/configuration.md#file-descriptor-limits).
 
 ## A command fails or returns null
 

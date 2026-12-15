@@ -69,10 +69,10 @@ names do not implement users, authorization, or ACL enforcement.
 ## Capacity and platform limits
 
 There is no enforced total dataset limit or eviction policy. Memory use
-includes data, connection buffers, a thread per connection, and persistence
-copy-on-write pages. Allocation can fail, and an OS/container memory limit
-can kill the server. Compatibility tests do not establish a throughput or
-high-connection-count guarantee.
+includes data, per-session buffers, a fixed pool of worker threads, and
+persistence copy-on-write pages. Allocation can fail, and an OS or container
+memory limit can kill the server. Compatibility tests do not establish a
+throughput or high-connection-count guarantee.
 
 Requests are limited to 1 MiB and 1,024 array elements per command. See
 [Protocol limits](protocol.md#request-limits) for exact counting and failures.
@@ -84,8 +84,9 @@ and child-safety limits are documented in
 
 ## Automated coverage
 
-Required client jobs start after Zig unit and process checks pass in
-[server/client CI](../../.github/workflows/zig-tests.yml). They use the
+Every required client profile runs on Linux and macOS after the Zig unit and
+process suites pass on both. These runs exercise epoll on Linux and kqueue on
+macOS. See the [server checks](../../.github/workflows/zig-tests.yml) and
 [reusable client workflow](../../.github/workflows/client-tests.yml).
 The [weekly workflow](../../.github/workflows/weekly-client-compatibility.yml)
 repeats the registered required pins without upgrading dependencies.

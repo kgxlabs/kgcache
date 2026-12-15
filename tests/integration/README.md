@@ -79,22 +79,27 @@ connection-local counts, protocol/database changes, and SETINFO ownership.
 LIST adds sorted IDs, caller inclusion, disconnect/reconnect visibility,
 label replacement, and rejected filters before dispatch.
 
-Unit cases inject allocation failures and concurrent snapshot changes. A real
-socket case leaves a 1 MiB LIST reply unread, checks observer PING and released
-collection locking, then requires shutdown to join the writer within five
-seconds. Keep this coverage when changing report formatting or locking.
+Registry unit tests check that snapshots survive concurrent label and membership
+changes. They also inject allocation failures and check that partial rows and
+locks are released.
 
 ### Transport cancellation
 
-Backpressure cases seed a 16 MiB value through AOF replay. A small-buffer reader
-requests GET then DEL but leaves the GET body unread. The later DEL must remain
-pending while another client completes PING and DBSIZE.
+Backpressure cases seed a 512 KiB value through AOF replay. A small-buffer
+reader pipelines 32 GETs followed by DEL. It reads the first reply header and
+leaves the body unread. DEL must remain pending while another client completes
+PING and DBSIZE.
 
-SIGTERM must wake blocked writers and idle readers and finish within the
-fixture's five-second stop deadline. Reset cases require continued observer
-progress and no internal error log for expected peer termination. Scripted I/O
-units separately check original error reporting, owner cleanup, and no appended
-error bytes or later command after partial output fails.
+The process case checks progress through the server executable. A separate
+[manager test](../../src/connection/manager_tests.zig) pins both connections to
+one worker. See the [two-client sequence](../../docs/develop/pipelining.md#when-a-reader-falls-behind)
+for the order of the replies.
+
+SIGTERM must stop the server within five seconds with these connections open.
+Reset cases require continued observer progress and no internal error log for
+expected peer termination. Scripted I/O tests check the source error and
+resource cleanup. They also check that a failed partial write ends the session
+without appending error bytes or executing the next command.
 
 ## Diagnose a failure
 

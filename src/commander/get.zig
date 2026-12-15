@@ -20,7 +20,7 @@ fn execute(ptr: *anyopaque, _: std.Io, data_store: *store.Store, client_state: *
     const self: *Get = @ptrCast(@alignCast(ptr));
 
     const key = self.arguments[0];
-    const maybe_object = try data_store.get(key, client_state.db_index);
+    const maybe_object = try data_store.get(key, client_state.dbIndex());
 
     if (maybe_object == null) {
         return Commander.Result.borrowed(.{ .null_value = .bulk_string });

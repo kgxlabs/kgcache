@@ -27,11 +27,61 @@ CLI settings. Settings are read once at startup; there is no live CONFIG API.
 | `port` | `6379` | 0 through 65535; 0 requests an OS-selected port |
 | `reuse-address` | `yes` | `yes` or `no`; controls SO_REUSEADDR |
 | `connection-buffer-size` | `1024` | Bytes, 1 through the maximum machine word; initial capacity is clamped to 1 MiB |
+| `client-buffer-memory-limit` | `268435456` | Shared client buffer budget in bytes (256 MiB); positive machine word, at least the clamped initial input capacity |
+| `maxclients` | `10000` | 1 through 4294967295; shared limit on queued, initializing, and active client connections |
+| `max-fd-backoff-ms` | `1000` | 1 through 4294967295 ms. Maximum listener retry delay after file descriptor exhaustion. |
+| `threads` | `4` | 1 through 128; connection worker count |
 | `databases` | `16` | 1 through 4294967295; valid SELECT indices are 0 through count minus 1 |
 
 The buffer setting does not change the fixed
 [request limits](protocol.md#request-limits). There is no `maxmemory` setting.
 Port 0 creates an ephemeral listener; it does not disable TCP.
+
+`threads` counts connection workers, not clients or all process threads.
+Each worker uses I/O multiplexing to serve many sockets through epoll on
+Linux or kqueue on macOS. Connections stay on their assigned worker, and
+workers share the Store. Increasing `threads` adds event loops; it does not
+remove shared Store contention or move existing connections between workers.
+See [architecture](../contribute/architecture.md) for the worker layout and
+scheduling flow.
+
+The client buffer budget covers input capacity, pending replies, and temporary
+copies during input growth. It is shared across all workers and is not allocated
+up front. Input buffers retain their capacity until disconnect. This budget does
+not cover stored data, session metadata, kernel buffers, or all temporary command
+allocations, so it is not a total process-memory limit.
+
+When the server refuses a new connection, it makes one nonblocking attempt to
+send a RESP error before closing the socket. The reply is
+`-ERR max number of clients reached` for `maxclients` and
+`-ERR server at capacity` for the buffer limit or worker capacity.
+A client may receive a partial reply or only see the connection close.
+Every 60 seconds, cron logs one warning with counts for `max_clients`,
+`buffer_limit`, and `no_worker_capacity` if any new connections were refused.
+An active connection is closed if its next buffer reservation cannot fit.
+
+The default scheduling policy targets general-purpose cache traffic. Each worker
+allows up to `min(128, maxclients)` unfinished setups, attempts 8 setups per pass,
+and runs up to 8 session turns per pass. A turn allows 32 commands, 64 KiB of
+reads, 64 KiB of writes, and 250 microseconds of processing. Time checks happen
+between operations and cannot preempt a slow command. These scheduling values
+are internal defaults, not configuration directives or measured latency guarantees.
+
+### File descriptor limits
+
+The startup budget sets aside 32 descriptors plus 4 per worker on Linux or 3
+per worker on macOS. If needed, kgcache tries to raise the soft open-file
+limit to fit that reserve and `maxclients`. The hard limit and the macOS process ceiling
+bound the raise. If the usable limit still falls short, kgcache logs the
+reduced client cap at startup. For example, on Linux with four workers and a
+usable limit of 256, the reserve is 48 and up to 208 clients fit. Startup
+fails before readiness if no client fits.
+
+`max-fd-backoff-ms` caps the time between listener retries when the process
+or system runs out of file descriptors. For example, `--max-fd-backoff-ms 125`
+gives a 50 ms wait, then 100 ms, then 125 ms for each further retry.
+A cap below 50 ms applies from the first retry. The next successful accept
+resets the delay.
 
 ## Persistence
 

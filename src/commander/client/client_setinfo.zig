@@ -30,8 +30,7 @@ fn execute(ptr: *anyopaque, _: std.Io, _: *store.Store, state: *Commander.Client
         if (byte < '!' or byte > '~') return error.Syntax;
     }
 
-    const context = state.connection_context orelse return error.MissingConnectionContext;
-    try context.setLibraryInfo(attribute, value);
+    try state.setLibraryInfo(attribute, value);
     return Commander.Result.borrowed(.{ .simple_string = "OK" });
 }
 

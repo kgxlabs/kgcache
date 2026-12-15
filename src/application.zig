@@ -1,7 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Cli = @import("cli.zig");
+const Config = @import("config.zig");
 const ConfigLoader = @import("config/loader.zig");
+const process_resource = @import("process_resource.zig");
+const ProcessResource = process_resource.Interface;
+const poller = @import("connection/poller.zig");
 pub const Server = @import("server.zig");
 const ReadyPipe = @import("readiness.zig");
 pub const logging = @import("logger.zig");
@@ -19,7 +24,73 @@ pub const ConfigureServer = struct {
 pub const Options = struct {
     lifecycle_hooks: ?LifecycleHooks = null,
     configure_server: ?ConfigureServer = null,
+    process_resource: ?ProcessResource = if (builtin.is_test) TestResource.unlimited else null,
 };
+
+// TODO: If we get more process related budget, give `Budget` a separate module
+const Budget = struct {
+    // Covers standard and inherited handles, listener, readiness, refusal and persistence.
+    const fixed_descriptors = 32;
+
+    requested_max_clients: u32,
+    reserve: u64,
+    required: u64,
+
+    fn init(requested_max_clients: u32, threads: u16, fixed_reserve: u64, descriptors_per_worker: u64) error{Overflow}!Budget {
+        const worker_reserve = try std.math.mul(u64, threads, descriptors_per_worker);
+        const reserve = try std.math.add(u64, fixed_reserve, worker_reserve);
+
+        return .{
+            .requested_max_clients = requested_max_clients,
+            .reserve = reserve,
+            .required = try std.math.add(u64, reserve, requested_max_clients),
+        };
+    }
+
+    fn effectiveMaxClients(self: Budget, actual_soft_limit: u64, platform_ceiling: ?u64) error{InsufficientFileDescriptors}!u32 {
+        const usable = @min(actual_soft_limit, platform_ceiling orelse actual_soft_limit);
+        if (usable <= self.reserve or self.requested_max_clients == 0) return error.InsufficientFileDescriptors;
+
+        return @intCast(@min(self.requested_max_clients, usable - self.reserve));
+    }
+
+    const Result = struct {
+        effective: u32,
+        reserve: u64,
+        limits: struct {
+            before: ProcessResource.Limits,
+            after: ProcessResource.Limits,
+        },
+        raise_error: ?ProcessResource.RaiseError,
+    };
+
+    fn negotiate(self: Budget, resource: ProcessResource) !Result {
+        const before = try resource.readLimits(.open_files);
+        const target = @min(self.required, before.hard, before.platform_ceiling orelse ProcessResource.Limits.unlimited);
+        var after = before;
+        var raise_error: ?ProcessResource.RaiseError = null;
+
+        if (target > before.soft) {
+            resource.raiseSoftLimit(.open_files, target, before.hard) catch |err| {
+                // Catching the error instead of throwing to let the process succeed even if we can't raise the soft limits
+                raise_error = err;
+            };
+            after = try resource.readLimits(.open_files);
+        }
+
+        return .{
+            .effective = self.effectiveMaxClients(after.soft, after.platform_ceiling) catch 0,
+            .reserve = self.reserve,
+            .limits = .{ .before = before, .after = after },
+            .raise_error = raise_error,
+        };
+    }
+};
+
+fn clientDescriptorBudget(config: Config, adapter: ?ProcessResource) !Budget.Result {
+    const budget = try Budget.init(config.max_clients, config.threads, Budget.fixed_descriptors, poller.descriptors_per_worker);
+    return budget.negotiate(adapter orelse try process_resource.init());
+}
 
 const LifecycleContext = struct {
     ready_pipe: ReadyPipe,
@@ -54,11 +125,20 @@ var shutdown_event: std.Io.Event = .unset;
 var shutdown_signal_number: std.atomic.Value(u32) = .init(0);
 var shutdown_io: std.Io = undefined;
 
-const ShutdownHandlers = struct {
+const ServerSignalHandlers = struct {
+    previous_pipe: std.posix.Sigaction,
     previous_int: std.posix.Sigaction,
     previous_term: std.posix.Sigaction,
 
-    fn install(io: std.Io) ShutdownHandlers {
+    fn install(io: std.Io) ServerSignalHandlers {
+        const ignore_pipe: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var previous_pipe: std.posix.Sigaction = undefined;
+        std.posix.sigaction(.PIPE, &ignore_pipe, &previous_pipe);
+
         shutdown_io = io;
         shutdown_signal_number.store(0, .release);
         shutdown_event.reset();
@@ -82,14 +162,16 @@ const ShutdownHandlers = struct {
         std.posix.sigaction(.TERM, &action, &previous_term);
 
         return .{
+            .previous_pipe = previous_pipe,
             .previous_int = previous_int,
             .previous_term = previous_term,
         };
     }
 
-    fn restore(self: ShutdownHandlers) void {
+    fn restore(self: ServerSignalHandlers) void {
         std.posix.sigaction(.INT, &self.previous_int, null);
         std.posix.sigaction(.TERM, &self.previous_term, null);
+        std.posix.sigaction(.PIPE, &self.previous_pipe, null);
     }
 };
 
@@ -145,13 +227,45 @@ pub fn run(init: std.process.Init, logger: logging.Logger, options: Options) !vo
     };
     defer lifecycle_context.ready_pipe.close();
 
+    const budget = clientDescriptorBudget(config, options.process_resource) catch |err| {
+        logger.err("app: failed to determine the open-file budget", err, @errorReturnTrace());
+        return err;
+    };
+
+    if (budget.effective < config.max_clients) {
+        var buffer: [320]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "app: open-file budget requested={d} effective={d} reserve={d} " ++
+            "soft_before={d} soft_after={d} hard={d} platform_ceiling={?d} raise_error={s}", .{
+            config.max_clients,
+            budget.effective,
+            budget.reserve,
+            budget.limits.before.soft,
+            budget.limits.after.soft,
+            budget.limits.after.hard,
+            budget.limits.after.platform_ceiling,
+            if (budget.raise_error) |err| @errorName(err) else "none",
+        }) catch unreachable;
+
+        if (budget.effective == 0) {
+            logger.err(message, error.InsufficientFileDescriptors, null);
+            return error.InsufficientFileDescriptors;
+        }
+
+        logger.warn(message);
+    }
+
+    var runtime_config = config;
+    runtime_config.max_clients = budget.effective;
+
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
 
-    const shutdown_handlers = ShutdownHandlers.install(init.io);
-    defer shutdown_handlers.restore();
+    // Zig has already set up I/O. Restore its SIGPIPE action after worker
+    // joins and socket cleanup, before Zig tears down the runtime.
+    const signal_handlers = ServerSignalHandlers.install(init.io);
+    defer signal_handlers.restore();
 
-    const server = Server.create(init.io, gpa.allocator(), config, logger, .{
+    const server = Server.create(init.io, gpa.allocator(), runtime_config, logger, .{
         .lifecycle_hooks = lifecycle_context.lifecycleHooks(),
     }) catch |err| {
         logger.err("app: failed to create server", err, @errorReturnTrace());
@@ -227,6 +341,98 @@ fn waitForShutdownSignal(io: std.Io) std.Io.Cancelable!std.posix.SIG {
 fn shutdownHandler(signal: std.posix.SIG) callconv(.c) void {
     shutdown_signal_number.store(@intFromEnum(signal), .release);
     shutdown_event.set(shutdown_io);
+}
+
+const TestResource = struct {
+    const unlimited: ProcessResource = .{ .vtable = &vtable };
+    const vtable: ProcessResource.VTable = .{ .readLimits = read, .raiseSoftLimit = raise };
+
+    before: ProcessResource.Limits,
+    after: ProcessResource.ReadError!ProcessResource.Limits,
+    deny_raise: bool,
+    reads: usize = 0,
+    target: ?u64 = null,
+    hard: ?u64 = null,
+
+    fn read(ptr: ?*anyopaque, _: ProcessResource.Resource) ProcessResource.ReadError!ProcessResource.Limits {
+        const context = ptr orelse return .{
+            .soft = ProcessResource.Limits.unlimited,
+            .hard = ProcessResource.Limits.unlimited,
+        };
+        const self: *TestResource = @ptrCast(@alignCast(context));
+        self.reads += 1;
+        return if (self.reads == 1) self.before else self.after;
+    }
+
+    fn raise(ptr: ?*anyopaque, _: ProcessResource.Resource, target: u64, hard: u64) ProcessResource.RaiseError!void {
+        const self: *TestResource = @ptrCast(@alignCast(ptr.?));
+        self.target = target;
+        self.hard = hard;
+        if (self.deny_raise) return error.PermissionDenied;
+    }
+};
+
+test "client descriptor negotiation uses readback after every attempted raise" {
+    const budget = try Budget.init(100, 4, 32, 3);
+    const Case = struct {
+        soft: u64,
+        hard: u64 = ProcessResource.Limits.unlimited,
+        ceiling: ?u64 = null,
+        target: ?u64 = null,
+        readback: ProcessResource.ReadError!u64 = 0,
+        denied: bool = false,
+        effective: ProcessResource.ReadError!u32,
+    };
+    for ([_]Case{
+        .{ .soft = 200, .effective = 100 },
+        .{ .soft = 64, .target = 144, .readback = 144, .effective = 100 },
+        .{ .soft = 50, .hard = 75, .target = 75, .readback = 75, .effective = 31 },
+        .{ .soft = 50, .ceiling = 80, .target = 80, .readback = 77, .effective = 33 },
+        .{ .soft = 50, .target = 144, .denied = true, .readback = 45, .effective = 1 },
+        .{ .soft = 200, .ceiling = 44, .effective = 0 },
+        .{ .soft = 50, .target = 144, .readback = error.PermissionDenied, .effective = error.PermissionDenied },
+    }) |case| {
+        var fake: TestResource = .{
+            .before = .{ .soft = case.soft, .hard = case.hard, .platform_ceiling = case.ceiling },
+            .after = if (case.readback) |soft| .{ .soft = soft, .hard = case.hard, .platform_ceiling = case.ceiling } else |err| err,
+            .deny_raise = case.denied,
+        };
+        const result = budget.negotiate(.{ .ptr = &fake, .vtable = &TestResource.vtable });
+        if (case.effective) |effective| {
+            const actual = try result;
+            const expected_error: ?ProcessResource.RaiseError = if (case.denied) error.PermissionDenied else null;
+            try std.testing.expectEqual(effective, actual.effective);
+            try std.testing.expectEqual(expected_error, actual.raise_error);
+        } else |err| try std.testing.expectError(err, result);
+        try std.testing.expectEqual(case.target, fake.target);
+        try std.testing.expectEqual(if (case.target != null) case.hard else null, fake.hard);
+        try std.testing.expectEqual(@as(usize, if (case.target != null) 2 else 1), fake.reads);
+    }
+}
+
+test "client descriptor budget uses the actual soft limit and platform ceiling" {
+    const testing = std.testing;
+    const budget = try Budget.init(100, 4, 32, 3);
+    try testing.expectEqual(44, budget.reserve);
+    try testing.expectEqual(144, budget.required);
+    try testing.expectError(error.InsufficientFileDescriptors, budget.effectiveMaxClients(43, null));
+    try testing.expectError(error.InsufficientFileDescriptors, budget.effectiveMaxClients(200, 44));
+    try testing.expectEqual(1, try budget.effectiveMaxClients(45, null));
+    try testing.expectEqual(2, try budget.effectiveMaxClients(200, 46));
+    try testing.expectEqual(100, try budget.effectiveMaxClients(200, null));
+}
+
+test "client descriptor budget supports the largest maxclients and checks overflow" {
+    const testing = std.testing;
+    const largest = std.math.maxInt(u32);
+    const budget = try Budget.init(largest, 4, 32, 4);
+    try testing.expectEqual(@as(u64, largest) + 48, budget.required);
+    try testing.expectEqual(largest, try budget.effectiveMaxClients(budget.required, null));
+
+    const limit = std.math.maxInt(u64);
+    try testing.expectError(error.Overflow, Budget.init(1, 2, 0, limit));
+    try testing.expectError(error.Overflow, Budget.init(1, 1, limit, 1));
+    try testing.expectError(error.Overflow, Budget.init(1, 1, limit, 0));
 }
 
 test "application reports loader failures once with the source error" {

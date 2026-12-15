@@ -16,8 +16,26 @@ zig build test-integration
 ```
 
 Unit tests cover in-process behavior. Process tests start an executable and
-check real TCP replies, files, exits, and restarts. Both must pass before the
-required client jobs run.
+check real TCP replies, files, exits, and restarts. Run on the affected OS
+when changing a poller. A native macOS run exercises kqueue, and a native
+Linux run exercises epoll.
+
+```mermaid
+flowchart TD
+    Linux["Linux: Zig unit and process tests"] --> Gate{"Both passed?"}
+    Mac["macOS: Zig unit and process tests"] --> Gate
+    Gate -->|Yes| GoNode["Run every pinned Go and Node profile on both platforms"]
+    Gate -->|No| Fail["Skip clients and fail the required check"]
+    GoNode --> Result["Require all profiles to pass on both platforms"]
+```
+
+The final check is named **Unit and process integration tests**. If it fails,
+open the failing OS or client-profile job. Process failure artifacts include
+the OS in the name. Client failure artifacts include both the profile and OS.
+To reproduce a single profile on that OS, use a command such as
+`make test-go CLIENT_PROFILE=go-redis-v9.22.0` from the repository root.
+The [weekly run](../../.github/workflows/weekly-client-compatibility.yml)
+uses the same workflow.
 
 | Layer | Command or guide | Main purpose |
 | --- | --- | --- |
@@ -61,11 +79,16 @@ the project test root when related tests live elsewhere.
 Test through replies, state changes, interfaces, and errors where practical.
 Do not make a production declaration public only to move a test.
 
-Put a component's fixture next to its tests. Use a nearby helper when inline
-and separate tests share it, as with
-[aof_test_helpers.zig](../../src/persistence/aof_test_helpers.zig). Use
-[src/tests/helpers.zig](../../src/tests/helpers.zig) for fixtures shared across
-component boundaries. Keep test-only imports with their callers.
+Keep helpers used by one test file private to that file. Put shared fixtures
+with the subsystem they model, even when tests in other subsystems use them.
+For example, [connection/testing.zig](../../src/connection/testing.zig) provides
+shared client setup and connection settings. Larger test doubles can stay in
+separate files, such as [test_network.zig](../../src/connection/test_network.zig).
+
+Use [src/tests/helpers.zig](../../src/tests/helpers.zig) for support that combines
+several subsystems. Extract helpers when callers need to share them, rather than
+creating one helper file per production file. Shared support must not import
+test suites. Keep test-only imports with their callers.
 
 Split production code around a responsibility and a useful interface. A large
 number of tests alone is not a reason to split it.

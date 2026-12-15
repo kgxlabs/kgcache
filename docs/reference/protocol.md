@@ -85,14 +85,17 @@ At EOF, an otherwise valid incomplete request is discarded without execution.
 
 A command validation error usually permits later requests. Malformed RESP
 receives one protocol error when possible and ends the session. A reply write
-or flush failure ends the session without adding an error to partial output
+failure ends the session without adding an error to partial output
 or executing later commands. Peer resets and broken pipes close quietly.
 
-Each reply finishes before the next command begins on that connection.
-A slow reader can block its worker while socket output waits for space.
-A successful local write does not prove the peer read the bytes. A disconnect
-does not undo earlier applied writes. Shutdown wakes blocked socket reads
-and writes before joining workers.
+The session stages one encoded reply at a time, up to 1 MiB including RESP
+framing. A larger reply closes the session before any of its bytes are sent.
+A reply within that limit also needs room in the client buffer budget.
+The next command on that connection starts after the socket accepts the whole
+reply. If the socket would block, the worker serves other sessions and resumes
+the write when the socket is ready. A disconnect leaves earlier mutations in
+place, even if the client missed their replies.
 
-See [Pipelines](../develop/pipelining.md) for client APIs and
+See [the two-client example](../develop/pipelining.md#when-a-reader-falls-behind)
+for how a worker handles a slow reader, and
 [Compatibility](compatibility.md#automated-coverage) for wire and process tests.
