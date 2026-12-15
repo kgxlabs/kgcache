@@ -951,7 +951,7 @@
         }
       },
       "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
-      "status": "admitted",
+      "status": "qualified",
       "proposal": {
         "schema_version": 1,
         "mode": "release",
@@ -1067,6 +1067,18 @@
         "eligibility_limits": [
           "Native source and image qualification must pass before publication."
         ]
+      },
+      "candidate_sha256": "10a9550fee9a8e3aa6d21c07fdf020b4aafecdb80fdcc0827c33f89a588127b4",
+      "candidate": {
+        "image_id": "sha256:e31015accad44a1f45bb3c3b0c500471efaddc884a50aca583b75be5184dc0aa",
+        "archive_sha256": "dd0a4a3d55b14ea478db3818de0aa14aab2858fd37ca8db532bb8884e0dda06e",
+        "run": {
+          "id": "49467251834",
+          "attempt": "1",
+          "workflow_ref": "kgxlabs/kgcache/.github/workflows/release.yml@refs/heads/main",
+          "workflow_sha": "5505c946d1442ef107826f1f3dfec025cdcdf889"
+        },
+        "artifact_id": "16845712727"
       }
     }
   },
