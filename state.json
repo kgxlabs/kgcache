@@ -1193,7 +1193,7 @@
         "decision_ref": "https://github.com/kgxlabs/kgcache/pull/299"
       },
       "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
-      "status": "admitted",
+      "status": "qualified",
       "proposal": {
         "schema_version": 1,
         "mode": "release",
@@ -1254,6 +1254,18 @@
         "eligibility_limits": [
           "Native source and image qualification must pass before publication."
         ]
+      },
+      "candidate_sha256": "19ef212eb979c30ca362eb3c6735e7f363629619b1225b0fb766f2ad05308aa0",
+      "candidate": {
+        "image_id": "sha256:9545e6c4cf310a4bd23ead4877944a1fc504c22d872ba385457491c1e6c1d552",
+        "archive_sha256": "209092713c09b6f3f1955963127d1733fae3a31935ce3e3460a0e8938cf43f13",
+        "run": {
+          "id": "49516437538",
+          "attempt": "1",
+          "workflow_ref": "kgxlabs/kgcache/.github/workflows/release.yml@refs/heads/release/0.2.0-rc.2",
+          "workflow_sha": "2c897ffe4538f8457a625b5f8cfc4bf44b85c2d2"
+        },
+        "artifact_id": "16868610955"
       }
     }
   },
