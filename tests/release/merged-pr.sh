@@ -23,6 +23,7 @@ check_release_artifact_identity() {
 
 merged_pr_fixture() {
     local number=$1 branch=$2 version_message=$3 main_fix=${4:-} source parent
+    local mainline=()
 
     if git -C "$fixture_repo" show-ref --verify --quiet "refs/heads/$branch"; then
         git -C "$fixture_repo" switch --quiet "$branch"
@@ -30,7 +31,10 @@ merged_pr_fixture() {
         git -C "$fixture_repo" switch --quiet -c "$branch" main
     fi
     if [[ -n "$main_fix" ]]; then
-        git -C "$fixture_repo" cherry-pick -x "$main_fix" > /dev/null
+        if git -C "$fixture_repo" rev-parse --verify --quiet "$main_fix^2" > /dev/null; then
+            mainline=(-m 1)
+        fi
+        git -C "$fixture_repo" cherry-pick -x ${mainline[@]+"${mainline[@]}"} "$main_fix" > /dev/null || return $?
         source=$(git -C "$fixture_repo" rev-parse HEAD)
     else
         printf '%s\n' "$number" > "$fixture_repo/release-request.txt"
@@ -227,23 +231,33 @@ check_merged_release_publication() {
 check_stable_release_prs() {
     local candidate_test_workspace="$publication_workspace/stable-first-candidate"
     local result="$publication_workspace/stable"
-    local source first_key first_tag actual_tag main_fix next_source next_key retry_key failed_key
+    local source first_source first_key first_tag actual_tag main_fix next_source next_key retry_key failed_key
+    local old_proof new_proof
 
     git -C "$fixture_repo" switch --quiet main
     source=$(merged_pr_fixture 60 release/0.6.0 'chore(release): prepare stable release')
+    first_source=$source
     git -C "$fixture_repo" switch --quiet main
+    git -C "$fixture_repo" switch --quiet -c stable-main-fix
     printf 'stable correction\n' > "$fixture_repo/stable-fix.txt"
-    main_fix=$(fixture_commit 'fix: correct stable fixture')
+    fixture_commit 'fix: correct stable fixture' > /dev/null
+    git -C "$fixture_repo" switch --quiet main
+    git -C "$fixture_repo" merge --quiet --no-ff stable-main-fix -m 'fix: merge stable fixture correction'
+    main_fix=$(git -C "$fixture_repo" rev-parse HEAD)
     fixture_pr 61 "$main_fix" main 2026-10-20T00:00:09Z
     git -C "$fixture_repo" push --quiet "$publication_remote" main
     next_source=$(merged_pr_fixture 62 release/0.6.0 'fix: backport stable correction' "$main_fix")
     expect_github_failure stable-request-order 'previous release merge has no stored request' coordinate_fixture enqueue \
         --event "$publication_workspace/release-event-62.json" --event-name pull_request --source "$next_source"
     coordinate_fixture enqueue --event "$publication_workspace/release-event-60.json" \
-        --event-name pull_request --source "$source" > "$result-first.json"
+        --event-name pull_request --source "$source" --output "$result-first-admission" > "$result-first.json"
     first_key=$(jq -r .request_key "$result-first.json")
     coordinate_fixture allocate --request "$first_key" --output "$result-first-selection" > "$result-first-allocated.json"
     jq -e '.version == "0.6.0"' "$result-first-allocated.json" > /dev/null
+    mutate_api pr-61.json '.title = "feat: expand the stable fixture"'
+    expect_github_failure feature-main-backport 'maintenance changes must not declare features' coordinate_fixture enqueue \
+        --event "$publication_workspace/release-event-62.json" --event-name pull_request --source "$next_source"
+    restore_api pr-61.json
     coordinate_fixture enqueue --event "$publication_workspace/release-event-62.json" \
         --event-name pull_request --source "$next_source" > "$result-next.json"
     next_key=$(jq -r .request_key "$result-next.json")
@@ -287,5 +301,24 @@ check_stable_release_prs() {
     jq -e '.version == "0.6.3" and .status == "admitted"' "$result-fourth-allocated.json" > /dev/null
     coordinate_fixture allocate --request "$failed_key" > "$result-failed-retry.json"
     jq -e '.version == "0.6.2" and .status == "admitted"' "$result-failed-retry.json" > /dev/null
-    printf 'Passed: stable patch merges, main-first backport, missing older bundle, frozen retries, and failed reservations\n'
+
+    route '/repos/fixture/kgcache/rules/branches/main?per_page=100' main-merge-rules.json
+    expect_github_failure unreviewed-main-rules 'release protection rules changed' coordinate_fixture enqueue \
+        --event "$publication_workspace/release-event-60.json" --event-name pull_request --source "$first_source"
+    old_proof=$(cat "$result-first-admission/rules-sha256")
+    jq -Sc '.main.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge"] else . end)' \
+        "$result-first-admission/rules-proof.json" > "$result-next-proof.json"
+    new_proof=$(release_sha256 "$result-next-proof.json")
+    git -C "$fixture_repo" switch --quiet main
+    jq --arg from "$old_proof" --arg to "$new_proof" \
+        '.enforcement_transitions = [{branch: "release/0.6.0", from: $from, to: $to}]' \
+        "$fixture_repo/.github/release-automation.json" > "$result-policy.json"
+    cp "$result-policy.json" "$fixture_repo/.github/release-automation.json"
+    fixture_commit 'chore(release): approve main merge rules' > /dev/null
+    git -C "$fixture_repo" push --quiet "$publication_remote" main
+    coordinate_fixture enqueue --event "$publication_workspace/release-event-60.json" --event-name pull_request --source "$first_source" \
+        > "$result-transition-retry.json"
+    cmp "$result-first-tagged.json" "$result-transition-retry.json"
+    route '/repos/fixture/kgcache/rules/branches/main?per_page=100' merge-rules.json
+    printf 'Passed: stable patches, main-first backport, frozen retries, failed reservations, and reviewed rules transition\n'
 }

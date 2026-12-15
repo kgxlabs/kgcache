@@ -18,12 +18,14 @@ checkout, create a temporary branch from that release target:
 ```sh
 git fetch origin
 git switch -c backport/0.2.1-describe-the-fix origin/release/0.2.1
-git cherry-pick -x MAIN_SQUASH_COMMIT_SHA
+git cherry-pick -m 1 -x MAIN_MERGE_SHA
 ```
 
-Replace the placeholder with the full commit produced by squash merging the
-fix into main. Open a PR against `release/0.2.1`. Include the original PR,
-source SHA, conflict resolutions, validation, and the cherry-pick reference.
+Replace the placeholder with the full SHA of the reviewed main PR's merge
+commit. `-m 1` applies the PR's changes relative to the previous main tip. For
+an older squash commit, use `git cherry-pick -x MAIN_SQUASH_COMMIT_SHA`.
+Open a PR against `release/0.2.1`. Include the original PR, source SHA,
+conflict resolutions, validation, and the cherry-pick reference.
 Test the target code: a clean cherry-pick does not establish compatibility.
 
 Release branches accept compatible fixes and necessary maintenance. New
@@ -204,9 +206,10 @@ Its `enabled` field controls production publication. Setup requires:
 2. The `release` environment secrets `RELEASE_APP_PRIVATE_KEY` and
    `DOCKERHUB_TOKEN`, plus variables `RELEASE_APP_ID` and `DOCKERHUB_USERNAME`.
    Its allowed refs include `release/*`, main, and `refs/pull/*/merge`.
-3. Main and release PR rules with resolved threads, squash-only merges,
-   deletion/force-push restrictions, and strict checks. Release targets add
-   Maintenance compatibility. Exact names and integration IDs come from settings.
+3. Separate main and release PR rules with resolved threads,
+   deletion/force-push restrictions, and strict checks. Use merge commits on
+   main and squash merges on release targets. Release targets add Maintenance
+   compatibility. Exact names and integration IDs come from settings.
 4. A base zero-approval PR rule without bypass actors, plus a separate
    one-approval ruleset whose only review bypass is the configured owner in
    **For pull requests only** mode. Classic review protection must permit the
@@ -219,10 +222,15 @@ Its `enabled` field controls production publication. Setup requires:
    tags. Line aliases and `latest` stay mutable. Configure its destination,
    App ID, tag ruleset ID, required checks, and enforcement baseline.
 
-Keep the separate **Require linear history** rule off. It can reject a new
-release branch that inherits historical merge commits. Squash-only PRs keep
-future changes linear, and the publisher requires one parent for a release
-request commit.
+Keep **Require linear history** off. Main uses merge commits, and release
+branches inherit those commits at the cut. Release PRs still require a
+single-parent squash commit. A reviewed main merge commit can be an initial
+RC source.
+
+For a reviewed ruleset change, `enforcement_transitions` in the trusted main
+settings can authorize the exact previous and replacement proof hashes for a
+release branch. The publisher still validates the effective rules. A transition
+preserves existing request versions and retained candidate identities.
 
 Accept updated App permissions on its installation before running jobs that
 need them. After merging workflow changes, start a new run: rerunning an older

@@ -15,6 +15,11 @@ def validate_automation($repository):
     (.enabled | type == "boolean") and .state_ref == "refs/heads/release-state";
     "invalid release automation settings")
   | require(review_bypass | . == null or type == "object"; "invalid review bypass")
+  | require((.enforcement_transitions // []) | type == "array" and
+      all(.[]; type == "object" and only_keys(["branch", "from", "to"]) and
+        (.branch | startswith("release/") and (.[8:] | line_name or semver)) and
+        (.from | checksum) and (.to | checksum) and .from != .to) and
+      length == (unique | length); "invalid enforcement transitions")
   | require((if has("blocked_versions") then .blocked_versions else [] end) |
       type == "array" and all(.[]; semver) and length == (unique | length);
       "invalid blocked versions")
@@ -89,9 +94,14 @@ def validate_ledger($repository):
   | require([.requests[] | select(.version != null and .status != "superseded") |
       .version] | length == (unique | length); "duplicate allocated version");
 
+# Accept only reviewed changes between exact fingerprints for this release branch.
+def enforcement_matches($config; $branch; $stored; $current):
+  $stored == $current or any(($config.enforcement_transitions // [])[];
+    .branch == $branch and .from == $stored and .to == $current);
+
 # API responses must come from the trusted collector. Ruleset detail is needed
 # because effective branch rules alone do not expose bypass permissions.
-def validate_merge_rules($required; $bypass):
+def validate_merge_rules($required; $bypass; $branch):
   . as $proof
   | require(.effective | type == "array"; "missing effective branch rules")
   | require(.rulesets | type == "array" and length > 0; "missing ruleset detail")
@@ -113,7 +123,9 @@ def validate_merge_rules($required; $bypass):
       any($proof.rulesets[]; .id == $id and .bypass_actors == []) and
       .parameters.dismiss_stale_reviews_on_push == true and
       .parameters.required_review_thread_resolution == true and
-      .parameters.allowed_merge_methods == ["squash"]); "missing required PR review protections")
+      (.parameters.allowed_merge_methods == ["squash"] or
+        ($branch == "main" and (.parameters.allowed_merge_methods | sort | . == ["merge"] or . == ["merge", "squash"]))));
+      "missing required PR review protections")
   | require(any(.effective[]; .type == "pull_request" and
       .parameters.required_approving_review_count >= 1); "missing required PR review protections")
   | require(any(.effective[]; .type == "required_status_checks" and
@@ -125,6 +137,7 @@ def validate_merge_rules($required; $bypass):
       "missing required status checks")
   | true;
 
+def validate_merge_rules($required; $bypass): validate_merge_rules($required; $bypass; "release/");
 def validate_merge_rules($required): validate_merge_rules($required; null);
 
 def proposer_state($ledger; $line):

@@ -152,6 +152,13 @@ github_commit_pr() {
     cp "$github_output/api/pr-$number.json" "$github_workspace/selected-pr.json"
 }
 
+github_main_backport_pr() {
+    github_commit_pr "$1" main "${2:-false}"
+    jq -r '.title + "\n" + (.body // "")' "$github_workspace/selected-pr.json" \
+        > "$github_workspace/main-pr-message"
+    release_validate_maintenance < "$github_workspace/main-pr-message"
+}
+
 github_activities() {
     local branch=$1 destination=$2 encoded
 
@@ -200,7 +207,7 @@ github_rules() {
                 --slurpfile config "$github_workspace/automation.json" \
                 'include "publication"; validate_merge_rules($config[0].required_checks.main +
                   (if $branch == "main" then [] else $config[0].required_checks.release end);
-                  ($config[0] | review_bypass))' \
+                  ($config[0] | review_bypass); $branch)' \
                 "$github_workspace/rules.json" > /dev/null
         fi
         cp "$github_workspace/rules.json" "$github_workspace/rules-${name//\//-}.json"
@@ -277,7 +284,7 @@ github_select_release_pr() {
     fi
     while IFS= read -r revision; do
         release_validate_main_commit "$repo" "$revision" "$policy"
-        github_commit_pr "$revision" main true
+        github_main_backport_pr "$revision" true
         jq -e --slurpfile release "$github_output/event.json" \
             '.merged_at <= $release[0].merged_at' "$github_workspace/selected-pr.json" > /dev/null ||
             release_fail 'release fix was not merged on main first'
@@ -285,8 +292,10 @@ github_select_release_pr() {
     encoded=$(jq -cn --arg repository "$github_repository" --arg branch "$branch" --arg source "$source" \
         '[1,"request",$repository,$branch,$source]')
     key=$(printf '%s' "$encoded" | release_sha256 /dev/stdin)
-    jq -e --arg key "$key" --arg fingerprint "$fingerprint" \
-        '.requests[$key] == null or .requests[$key].enforcement_sha256 == $fingerprint' \
+    jq -e -L "$RELEASE_ROOT/tools/release" --arg key "$key" --arg fingerprint "$fingerprint" \
+        --slurpfile config "$github_workspace/automation.json" \
+        'include "publication"; .requests[$key] |
+          . == null or enforcement_matches($config[0]; .branch; .enforcement_sha256; $fingerprint)' \
         "$ledger" > /dev/null || release_fail 'release protection rules changed; review before retrying'
     if jq -e --arg key "$key" '.requests[$key] != null' "$ledger" > /dev/null; then
         jq --arg key "$key" '.requests[$key].event' "$ledger" > "$github_output/event.json"
@@ -341,7 +350,8 @@ github_select_dispatch() {
     git --no-replace-objects -C "$repo" merge-base --is-ancestor "$source" refs/remotes/origin/main ||
         release_fail 'manual publication source must be a reviewed main commit'
     parent=$(git --no-replace-objects -C "$repo" show -s --format=%P "$source")
-    [[ "$parent" =~ ^[0-9a-f]{40}$ ]] || release_fail 'manual publication source must have exactly one parent'
+    [[ "$parent" =~ ^[0-9a-f]{40}(\ [0-9a-f]{40})?$ ]] ||
+        release_fail 'manual publication source must have one or two parents'
     github_commit_pr "$source" main true
     jq -e --slurpfile config "$github_workspace/automation.json" \
         --slurpfile run "$github_output/api/dispatch-run.json" \
@@ -362,9 +372,11 @@ github_select_dispatch() {
     if jq -e --arg key "$key" '.requests[$key] != null' "$ledger" > /dev/null; then
         jq -e -L "$RELEASE_ROOT/tools/release" --arg key "$key" --arg run "$run" --arg resume "$resume" \
             --rawfile fingerprint "$github_output/rules-sha256" \
+            --slurpfile config "$github_workspace/automation.json" \
             'include "publication"; .requests[$key] | publication_run_matches($run; $resume) and
               (.event.trigger | IN("workflow_dispatch", "repository_dispatch")) and
-              .enforcement_sha256 == ($fingerprint | rtrimstr("\n"))' "$ledger" > /dev/null ||
+              enforcement_matches($config[0]; .branch; .enforcement_sha256; ($fingerprint | rtrimstr("\n")))' \
+            "$ledger" > /dev/null ||
             release_fail 'source already has a release request or protections changed; retry its original workflow'
         jq --arg key "$key" '.requests[$key].event' "$ledger" > "$github_output/event.json"
     else
@@ -424,7 +436,9 @@ github_select_durable() {
               enforcement_sha256: $fingerprint, creation: $state[0].creation, updates: []}' \
             > "$github_output/line-record.json"
     else
-        jq -e --arg fingerprint "$fingerprint" '.enforcement_sha256 == $fingerprint' \
+        jq -e -L "$RELEASE_ROOT/tools/release" --arg fingerprint "$fingerprint" \
+            --slurpfile config "$github_workspace/automation.json" \
+            'include "publication"; enforcement_matches($config[0]; .branch; .enforcement_sha256; $fingerprint)' \
             "$github_output/line-record.json" > /dev/null ||
             release_fail 'admission rules changed; review and reconcile the enforcement baseline'
         if jq -e --arg branch "$branch" --arg source "$source" \
@@ -460,7 +474,7 @@ github_select_durable() {
         release_backport_commits < "$github_workspace/message" > "$github_workspace/main-commits"
         while IFS= read -r main_sha; do
             release_validate_main_commit "$repo" "$main_sha" "$policy"
-            github_commit_pr "$main_sha" main true
+            github_main_backport_pr "$main_sha" true
             jq -e --slurpfile backport "$github_workspace/current-pr.json" \
                 '.merged_at <= $backport[0].merged_at' "$github_workspace/selected-pr.json" > /dev/null ||
                 release_fail 'backport source was not merged on main first'
@@ -469,10 +483,10 @@ github_select_durable() {
             --slurpfile pr "$github_workspace/current-pr.json" \
             'include "policy"; if fix_request($message; $pr[0].title) then "fix" else "maintenance" end')
         jq -Rn '[inputs | select(length > 0)]' "$github_workspace/main-commits" > "$github_workspace/main.json"
-        jq --arg source "$source" --arg before "$last" --arg kind "$kind" \
+        jq --arg source "$source" --arg before "$last" --arg kind "$kind" --arg fingerprint "$fingerprint" \
             --arg ref "https://github.com/$github_repository/pull/$number" \
             --slurpfile commits "$github_workspace/main.json" \
-            '.last_source_sha = $source | .updates += [{source_sha: $source, before_sha: $before,
+            '.last_source_sha = $source | .enforcement_sha256 = $fingerprint | .updates += [{source_sha: $source, before_sha: $before,
               kind: $kind, decision_ref: $ref, main_commits: $commits[0]}]' \
             "$github_output/line-record.json" > "$github_workspace/line-next.json"
         mv "$github_workspace/line-next.json" "$github_output/line-record.json"
@@ -594,7 +608,7 @@ github_select_branch() {
         [[ "$kind" != fix || -s "$github_workspace/main-commits" ]] ||
             release_fail 'fix squash message must retain the full main cherry-pick reference'
         while IFS= read -r main_sha; do
-            github_commit_pr "$main_sha" main
+            github_main_backport_pr "$main_sha"
             jq -e --slurpfile backport "$github_output/api/pr-$number.json" \
                 '.merged_at <= $backport[0].merged_at' "$github_workspace/selected-pr.json" > /dev/null ||
                 release_fail 'backport source was not merged on main first'

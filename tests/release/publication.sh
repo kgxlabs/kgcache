@@ -104,6 +104,8 @@ setup_publication_rules() {
         encoded=$(jq -rn --arg branch "$branch" '$branch | @uri')
         route "/repos/fixture/kgcache/rules/branches/$encoded?per_page=100" merge-rules.json
     done
+    jq 'map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge"] else . end)' \
+        "$fixture_api/merge-rules.json" > "$fixture_api/main-merge-rules.json"
     route '/repos/fixture/kgcache/rules/branches/release-state?per_page=100' state-rules.json
     git -C "$fixture_repo" switch --quiet main
     jq 'del(.review_bypass) | .repository = "fixture/kgcache" | .enabled = true | .publisher_app_id = 42 | .tag_ruleset_id = 3 |
@@ -469,6 +471,13 @@ check_owner_review_rules() {
         {login: "maintainer", id: 101} as $owner |
         [{context: "PR title", integration_id: 15368}] as $checks |
         (validate_merge_rules($checks; $owner)) and
+        (validate_merge_rules($checks; $owner; "main")) and
+        (.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge"] else . end) |
+          validate_merge_rules($checks; $owner; "main")) and
+        (.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["squash", "merge"] else . end) |
+          validate_merge_rules($checks; $owner; "main")) and
+        (try (.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge", "rebase"] else . end) |
+          validate_merge_rules($checks; $owner; "main") | false) catch true) and
         (try (validate_merge_rules($checks) | false) catch true) and
         (try (.rulesets[1].bypass_actors[0].actor_id = 202 |
           validate_merge_rules($checks; $owner) | false) catch true) and
@@ -485,6 +494,19 @@ check_owner_review_rules() {
           validate_merge_rules($checks; $owner) | false) catch true)' \
         "$publication_workspace/owner-rules.json" > /dev/null
     printf 'Passed: owner review bypass cannot bypass CI or branch protections\n'
+}
+
+check_enforcement_transitions() {
+    jq -en -L "$RELEASE_ROOT/tools/release" 'include "publication";
+        ("a" * 64) as $old | ("b" * 64) as $new |
+        {enforcement_transitions: [{branch: "release/0.1.0-rc", from: $old, to: $new}]} as $config |
+        enforcement_matches({}; "release/0.1.0-rc"; $old; $old) and
+        enforcement_matches($config; "release/0.1.0-rc"; $old; $new) and
+        (enforcement_matches({}; "release/0.1.0-rc"; $old; $new) | not) and
+        (enforcement_matches($config; "release/0.1.0"; $old; $new) | not) and
+        (enforcement_matches($config; "release/0.1.0-rc"; $new; $old) | not) and
+        (enforcement_matches($config; "release/0.1.0-rc"; $old; ("c" * 64)) | not)' > /dev/null
+    printf 'Passed: reviewed fingerprint transitions are exact, directional, and scoped by branch\n'
 }
 
 main() {
@@ -511,6 +533,7 @@ main() {
     check_clean_pull
     check_publication_protections
     check_owner_review_rules
+    check_enforcement_transitions
     check_release_artifact_identity
     check_merged_release_prs
     check_stable_release_prs
