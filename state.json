@@ -1497,6 +1497,37 @@
             "src-85961bed260ef2d9135849e0657f52c31caabfa32243452c388241fdd72c94fc"
           ]
         }
+      },
+      "github": {
+        "intent": {
+          "tag_name": "v0.2.0-rc.3",
+          "name": "v0.2.0-rc.3",
+          "target_commitish": "dab52c6854ba6b9b56739dccdab0e1c101c10cd0",
+          "prerelease": true,
+          "body": "## Changes in 0.2.0-rc.3\n\n- Enable `TCP_NODELAY` on accepted connections so small replies can be sent promptly (#302).\n- Carry forward the build allocator guide from #299.\n\nCut from `main` at `7a772d1f54c1a7369458e3995c10c19231671be6`.\n\nImage: `docker.io/kgxlabs/kgcache@sha256:afb7d65757d5c86e4186b97e493c076ff47564fe71dcd691493e007050d81b78`\n\nPlatform: `linux/amd64`\nSource: `dab52c6854ba6b9b56739dccdab0e1c101c10cd0`\n",
+          "assets": [
+            {
+              "name": "build-info.json",
+              "sha256": "f72097b2d5072b56eb07e17d40df5653690d3f9688743af38f32df850d2ca442",
+              "bytes": 733
+            },
+            {
+              "name": "release-info.json",
+              "sha256": "81938c26b3389325088db81568e4e6d5d6e7412169ef712ab20c16b2b0fae848",
+              "bytes": 1726
+            },
+            {
+              "name": "qualification.json",
+              "sha256": "464b1bd963ca4c200e845f27ad1c5b29061d9706d2651d14da8490ff6ac40e1b",
+              "bytes": 3381
+            },
+            {
+              "name": "SHA256SUMS",
+              "sha256": "4e6f301868ea89408de79ae703572d86f7a1a5fecfa07a96432c74eaad77a6bf",
+              "bytes": 251
+            }
+          ]
+        }
       }
     }
   },
