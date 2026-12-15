@@ -951,7 +951,7 @@
         }
       },
       "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
-      "status": "tagged",
+      "status": "image",
       "proposal": {
         "schema_version": 1,
         "mode": "release",
@@ -1115,6 +1115,13 @@
           "candidate_sha256": "10a9550fee9a8e3aa6d21c07fdf020b4aafecdb80fdcc0827c33f89a588127b4",
           "service_sha256": "bd086a7a3910b27c4fa55e38d33ca57421d92a0a7be847b449a3b987b166af72",
           "request_key": "4695c92b08e74e142b2d2b61c6b7071868db29bbb2563ef84075b73411e1b695"
+        },
+        "fixed": {
+          "digest": "sha256:390f490376a957414be5dae5630bcb715c03085060dfa73773ae4c50cd0f8b57",
+          "tags": [
+            "0.2.0-rc.1",
+            "src-feb7ff30fbb044a3a9aac24cba818df24b81547d0b770a271437783e6fc84408"
+          ]
         }
       }
     }
