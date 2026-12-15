@@ -24,6 +24,8 @@ git cherry-pick -m 1 -x MAIN_MERGE_SHA
 Replace the placeholder with the full SHA of the reviewed main PR's merge
 commit. `-m 1` applies the PR's changes relative to the previous main tip. For
 an older squash commit, use `git cherry-pick -x MAIN_SQUASH_COMMIT_SHA`.
+Use a merge commit on main for a multi-commit fix you expect to backport as a
+unit. This gives the full PR one merge SHA to reference.
 Open a PR against `release/0.2.1`. Include the original PR, source SHA,
 conflict resolutions, validation, and the cherry-pick reference.
 Test the target code: a clean cherry-pick does not establish compatibility.
@@ -207,9 +209,9 @@ Its `enabled` field controls production publication. Setup requires:
    `DOCKERHUB_TOKEN`, plus variables `RELEASE_APP_ID` and `DOCKERHUB_USERNAME`.
    Its allowed refs include `release/*`, main, and `refs/pull/*/merge`.
 3. Separate main and release PR rules with resolved threads,
-   deletion/force-push restrictions, and strict checks. Use merge commits on
-   main and squash merges on release targets. Release targets add Maintenance
-   compatibility. Exact names and integration IDs come from settings.
+   deletion/force-push restrictions, and strict checks. Main allows merge
+   commits, squash, and rebase. Release targets use squash merges and add
+   Maintenance compatibility. Exact names and integration IDs come from settings.
 4. A base zero-approval PR rule without bypass actors, plus a separate
    one-approval ruleset whose only review bypass is the configured owner in
    **For pull requests only** mode. Classic review protection must permit the
@@ -222,7 +224,7 @@ Its `enabled` field controls production publication. Setup requires:
    tags. Line aliases and `latest` stay mutable. Configure its destination,
    App ID, tag ruleset ID, required checks, and enforcement baseline.
 
-Keep **Require linear history** off. Main uses merge commits, and release
+Keep **Require linear history** off. Main permits merge commits, and release
 branches inherit those commits at the cut. Release PRs still require a
 single-parent squash commit. A reviewed main merge commit can be an initial
 RC source.

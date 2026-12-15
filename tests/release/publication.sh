@@ -104,7 +104,7 @@ setup_publication_rules() {
         encoded=$(jq -rn --arg branch "$branch" '$branch | @uri')
         route "/repos/fixture/kgcache/rules/branches/$encoded?per_page=100" merge-rules.json
     done
-    jq 'map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge"] else . end)' \
+    jq 'map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge", "squash", "rebase"] else . end)' \
         "$fixture_api/merge-rules.json" > "$fixture_api/main-merge-rules.json"
     route '/repos/fixture/kgcache/rules/branches/release-state?per_page=100' state-rules.json
     git -C "$fixture_repo" switch --quiet main
@@ -475,6 +475,8 @@ check_owner_review_rules() {
         (.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge"] else . end) |
           validate_merge_rules($checks; $owner; "main")) and
         (.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["squash", "merge"] else . end) |
+          validate_merge_rules($checks; $owner; "main")) and
+        (.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge", "squash", "rebase"] else . end) |
           validate_merge_rules($checks; $owner; "main")) and
         (try (.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge", "rebase"] else . end) |
           validate_merge_rules($checks; $owner; "main") | false) catch true) and

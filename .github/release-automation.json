@@ -13,12 +13,12 @@
     {
       "branch": "release/0.1.0",
       "from": "be444680c9818f884ec34b70c9674f929df07f5d61e112f52015c738fd7c6d5a",
-      "to": "61b493e08be2ab8ebf310f48375b7c831f84d393c629b3d8eb29e5e9c7a535b3"
+      "to": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451"
     },
     {
       "branch": "release/0.1.0-rc",
       "from": "be444680c9818f884ec34b70c9674f929df07f5d61e112f52015c738fd7c6d5a",
-      "to": "61b493e08be2ab8ebf310f48375b7c831f84d393c629b3d8eb29e5e9c7a535b3"
+      "to": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451"
     }
   ],
   "required_checks": {

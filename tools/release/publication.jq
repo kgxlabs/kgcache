@@ -124,7 +124,8 @@ def validate_merge_rules($required; $bypass; $branch):
       .parameters.dismiss_stale_reviews_on_push == true and
       .parameters.required_review_thread_resolution == true and
       (.parameters.allowed_merge_methods == ["squash"] or
-        ($branch == "main" and (.parameters.allowed_merge_methods | sort | . == ["merge"] or . == ["merge", "squash"]))));
+        ($branch == "main" and (.parameters.allowed_merge_methods | sort |
+          . == ["merge"] or . == ["merge", "squash"] or . == ["merge", "rebase", "squash"]))));
       "missing required PR review protections")
   | require(any(.effective[]; .type == "pull_request" and
       .parameters.required_approving_review_count >= 1); "missing required PR review protections")

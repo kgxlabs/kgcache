@@ -306,7 +306,8 @@ check_stable_release_prs() {
     expect_github_failure unreviewed-main-rules 'release protection rules changed' coordinate_fixture enqueue \
         --event "$publication_workspace/release-event-60.json" --event-name pull_request --source "$first_source"
     old_proof=$(cat "$result-first-admission/rules-sha256")
-    jq -Sc '.main.effective |= map(if .type == "pull_request" then .parameters.allowed_merge_methods = ["merge"] else . end)' \
+    jq -Sc '.main.effective |= map(if .type == "pull_request" then
+        .parameters.allowed_merge_methods = ["merge", "squash", "rebase"] else . end)' \
         "$result-first-admission/rules-proof.json" > "$result-next-proof.json"
     new_proof=$(release_sha256 "$result-next-proof.json")
     git -C "$fixture_repo" switch --quiet main
