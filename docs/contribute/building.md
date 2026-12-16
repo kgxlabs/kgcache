@@ -41,6 +41,18 @@ fails. A missing value after a script's `--version` also fails. Docker treats
 an empty `VERSION` as an omitted development input, but a clean image requires
 an explicit version.
 
+## Select the server allocator
+
+Use `-Dallocator` to select the allocator when building the server:
+
+- `debug` uses Zig's debug allocator. This is the default for `zig build`.
+- `libc` uses the C allocator. Release binaries and qualified release images use this option.
+- `smp` uses Zig's SMP allocator.
+
+```sh
+zig build -Dallocator=libc
+```
+
 ## Build for another target
 
 Cross-compile without running the result:
