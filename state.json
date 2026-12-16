@@ -1567,7 +1567,68 @@
         "decision_ref": "https://github.com/kgxlabs/kgcache/pull/305"
       },
       "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
-      "status": "queued"
+      "status": "admitted",
+      "proposal": {
+        "schema_version": 1,
+        "mode": "release",
+        "repository": "kgxlabs/kgcache",
+        "publishable": false,
+        "proposal_only": true,
+        "qualification_required": true,
+        "source_sha": "5c53985f39fbb6ac101df1b2c89a3b262546cf1e",
+        "development_version": "0.0.0",
+        "policy_sha": "7a772d1f54c1a7369458e3995c10c19231671be6",
+        "original_policy_sha": "7a772d1f54c1a7369458e3995c10c19231671be6",
+        "reservation": null,
+        "line": "0.2",
+        "branch": "release/0.2.0",
+        "cut_sha": "5c53985f39fbb6ac101df1b2c89a3b262546cf1e",
+        "version": "0.2.0",
+        "intended_tag": "v0.2.0",
+        "channel": "regular",
+        "image": {
+          "version_tag": "0.2.0",
+          "source_version_key": "9401495f72e6308f6cdfbbd24d39b4c424e178273a7fef672a159848262c34e6",
+          "source_tag": "src-9401495f72e6308f6cdfbbd24d39b4c424e178273a7fef672a159848262c34e6"
+        },
+        "request_key": "f8e4e319a0a7bccc7af0b7e768234e6ecbd31502d946ccbed7d1e3c8358826d3",
+        "event": {
+          "schema_version": 1,
+          "repository": "kgxlabs/kgcache",
+          "kind": "release",
+          "branch": "release/0.2.0",
+          "source_sha": "5c53985f39fbb6ac101df1b2c89a3b262546cf1e",
+          "version": "0.2.0",
+          "pr_number": 305,
+          "head_sha": "62c4bf352737f1a9fcefd75abad9f224c1d30dd1",
+          "merged_at": "2026-12-16T03:46:35Z",
+          "title": "docs: carry forward the allocator guide for v0.2.0",
+          "notes": "## Changes in v0.2.0\n\n- Use I/O multiplexing for client connections with epoll on Linux and kqueue on macOS (#277).\n- Enable `TCP_NODELAY` on accepted connections so small replies can be sent promptly (#302).\n- Select the server allocator at build time with `-Dallocator`. Release builds use `libc` (#298).\n\nThe source tree matches [v0.2.0-rc.3](https://github.com/kgxlabs/kgcache/releases/tag/v0.2.0-rc.3), including the allocator build guide from #303.\n\nSee the [compatibility reference](https://github.com/kgxlabs/kgcache/blob/v0.2.0-rc.3/docs/reference/compatibility.md) for supported RESP2 and RESP3 behavior, tested clients, and platform limits. The release image targets Linux amd64.\n\n[Full changelog](https://github.com/kgxlabs/kgcache/compare/v0.1.1...v0.2.0)",
+          "decision_ref": "https://github.com/kgxlabs/kgcache/pull/305"
+        },
+        "source_eligible": true,
+        "reused": false,
+        "supersedes": [],
+        "decision_ref": "https://github.com/kgxlabs/kgcache/pull/305",
+        "release_notes": {
+          "pr_number": 305,
+          "body": "## Changes in v0.2.0\n\n- Use I/O multiplexing for client connections with epoll on Linux and kqueue on macOS (#277).\n- Enable `TCP_NODELAY` on accepted connections so small replies can be sent promptly (#302).\n- Select the server allocator at build time with `-Dallocator`. Release builds use `libc` (#298).\n\nThe source tree matches [v0.2.0-rc.3](https://github.com/kgxlabs/kgcache/releases/tag/v0.2.0-rc.3), including the allocator build guide from #303.\n\nSee the [compatibility reference](https://github.com/kgxlabs/kgcache/blob/v0.2.0-rc.3/docs/reference/compatibility.md) for supported RESP2 and RESP3 behavior, tested clients, and platform limits. The release image targets Linux amd64.\n\n[Full changelog](https://github.com/kgxlabs/kgcache/compare/v0.1.1...v0.2.0)",
+          "sha256": "360a511ea0061bf24fc67087b0b0aaf661fd0e1694f7e1e15fff7b18d2446a86"
+        },
+        "state_request": {
+          "mode": "release",
+          "repository": "kgxlabs/kgcache",
+          "branch": "release/0.2.0",
+          "source_sha": "5c53985f39fbb6ac101df1b2c89a3b262546cf1e",
+          "policy_sha": "7a772d1f54c1a7369458e3995c10c19231671be6",
+          "request_key": "f8e4e319a0a7bccc7af0b7e768234e6ecbd31502d946ccbed7d1e3c8358826d3",
+          "version": "0.2.0",
+          "status": "proposed"
+        },
+        "eligibility_limits": [
+          "Native source and image qualification must pass before publication."
+        ]
+      }
     }
   },
   "aliases": {
