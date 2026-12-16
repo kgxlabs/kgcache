@@ -1567,7 +1567,7 @@
         "decision_ref": "https://github.com/kgxlabs/kgcache/pull/305"
       },
       "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
-      "status": "image",
+      "status": "release",
       "proposal": {
         "schema_version": 1,
         "mode": "release",
@@ -1717,6 +1717,10 @@
         },
         "draft": {
           "id": 484248773
+        },
+        "published": {
+          "id": 484248773,
+          "verified": true
         }
       }
     }
