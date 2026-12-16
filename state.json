@@ -1640,6 +1640,10 @@
           "workflow_sha": "5c53985f39fbb6ac101df1b2c89a3b262546cf1e"
         },
         "artifact_id": "16960654252"
+      },
+      "tag_intent": {
+        "object_sha": "c9c85ea65284e471c142231a6ac59355ce9a6bda",
+        "epoch": "1797393715"
       }
     }
   },
