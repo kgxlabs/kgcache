@@ -1567,7 +1567,7 @@
         "decision_ref": "https://github.com/kgxlabs/kgcache/pull/305"
       },
       "enforcement_sha256": "ddf03ca9d9c9948f1f8dad9b716af7915f78c6da125378f0c4b4166a2d6db451",
-      "status": "qualified",
+      "status": "tagged",
       "proposal": {
         "schema_version": 1,
         "mode": "release",
@@ -1644,7 +1644,8 @@
       "tag_intent": {
         "object_sha": "c9c85ea65284e471c142231a6ac59355ce9a6bda",
         "epoch": "1797393715"
-      }
+      },
+      "tag_object_sha": "c9c85ea65284e471c142231a6ac59355ce9a6bda"
     }
   },
   "aliases": {
