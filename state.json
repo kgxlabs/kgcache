@@ -1653,6 +1653,11 @@
           "engine_id": "f5c8a4f0-e844-4a68-8e0e-aef6d6f4d520",
           "image_id": "sha256:16d03311b6625c5c96fd5ece4066c5477e5226f566de224ba7f4c5851bb4dcdf",
           "candidate_sha256": "095b4c5d1b0f53f163848019e470e235a048184dde8408015c99740dd1765769"
+        },
+        "uploaded": {
+          "digest": "sha256:14a11e2bea0be0780beb6400566d9b2063665a40fb816090a8b08f8a6332449d",
+          "media_type": "application/vnd.docker.distribution.manifest.v2+json",
+          "config_digest": "sha256:16d03311b6625c5c96fd5ece4066c5477e5226f566de224ba7f4c5851bb4dcdf"
         }
       }
     }
