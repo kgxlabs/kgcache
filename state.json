@@ -1722,6 +1722,44 @@
           "id": 484248773,
           "verified": true
         }
+      },
+      "alias": {
+        "intent": {
+          "line": {
+            "key": "line/0.2",
+            "tag": "0.2",
+            "previous": null,
+            "advance": true,
+            "target": {
+              "version": "0.2.0",
+              "digest": "sha256:14a11e2bea0be0780beb6400566d9b2063665a40fb816090a8b08f8a6332449d",
+              "request_key": "f8e4e319a0a7bccc7af0b7e768234e6ecbd31502d946ccbed7d1e3c8358826d3",
+              "repository": "docker.io/kgxlabs/kgcache",
+              "release_id": 484248773
+            },
+            "reason": "higher precedence"
+          },
+          "latest": {
+            "key": "latest",
+            "tag": "latest",
+            "previous": {
+              "version": "0.1.1",
+              "digest": "sha256:22be2ad7dd6e915e8098800d032a5c246c0efab866ab5a9c3aca46b5a59e7740",
+              "request_key": "875a03134e6443156703016709c7808e23586925c58b9dc49274ae51f1e4c32e",
+              "repository": "docker.io/kgxlabs/kgcache",
+              "release_id": 425127739
+            },
+            "advance": true,
+            "target": {
+              "version": "0.2.0",
+              "digest": "sha256:14a11e2bea0be0780beb6400566d9b2063665a40fb816090a8b08f8a6332449d",
+              "request_key": "f8e4e319a0a7bccc7af0b7e768234e6ecbd31502d946ccbed7d1e3c8358826d3",
+              "repository": "docker.io/kgxlabs/kgcache",
+              "release_id": 484248773
+            },
+            "reason": "higher precedence"
+          }
+        }
       }
     }
   },
