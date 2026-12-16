@@ -1684,6 +1684,37 @@
             "src-9401495f72e6308f6cdfbbd24d39b4c424e178273a7fef672a159848262c34e6"
           ]
         }
+      },
+      "github": {
+        "intent": {
+          "tag_name": "v0.2.0",
+          "name": "v0.2.0",
+          "target_commitish": "5c53985f39fbb6ac101df1b2c89a3b262546cf1e",
+          "prerelease": false,
+          "body": "## Changes in v0.2.0\n\n- Use I/O multiplexing for client connections with epoll on Linux and kqueue on macOS (#277).\n- Enable `TCP_NODELAY` on accepted connections so small replies can be sent promptly (#302).\n- Select the server allocator at build time with `-Dallocator`. Release builds use `libc` (#298).\n\nThe source tree matches [v0.2.0-rc.3](https://github.com/kgxlabs/kgcache/releases/tag/v0.2.0-rc.3), including the allocator build guide from #303.\n\nSee the [compatibility reference](https://github.com/kgxlabs/kgcache/blob/v0.2.0-rc.3/docs/reference/compatibility.md) for supported RESP2 and RESP3 behavior, tested clients, and platform limits. The release image targets Linux amd64.\n\n[Full changelog](https://github.com/kgxlabs/kgcache/compare/v0.1.1...v0.2.0)\n\nImage: `docker.io/kgxlabs/kgcache@sha256:14a11e2bea0be0780beb6400566d9b2063665a40fb816090a8b08f8a6332449d`\n\nPlatform: `linux/amd64`\nSource: `5c53985f39fbb6ac101df1b2c89a3b262546cf1e`\n",
+          "assets": [
+            {
+              "name": "build-info.json",
+              "sha256": "572555001e434e0d98ce73211a362b166b755b5ca0a5e313ed951d7872df58ef",
+              "bytes": 728
+            },
+            {
+              "name": "release-info.json",
+              "sha256": "0c154a275fca9ef1241eacfc0d5331099153b81d7eaac160b67080efa00ec035",
+              "bytes": 1711
+            },
+            {
+              "name": "qualification.json",
+              "sha256": "8d1d6da9389f76f2af4b0a790e88f9f822434ee5ff99872bbdb10987fb0fda39",
+              "bytes": 3371
+            },
+            {
+              "name": "SHA256SUMS",
+              "sha256": "4f1958cc5cd64cbb3c352d80f2e873fa881ee3f7abf5d9670afa37a5ba8d1c75",
+              "bytes": 251
+            }
+          ]
+        }
       }
     }
   },
