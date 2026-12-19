@@ -36,7 +36,7 @@ _persistence_state: *PersistenceState,
 _db_index: u32,
 
 const vtable: Storage.VTable = .{
-    .begin = begin,
+    .acquire = acquire,
     .get = get,
     .put = put,
     .remove = remove,
@@ -57,7 +57,6 @@ pub fn storage(self: *NotifierStorage) Storage {
         .ptr = self,
         .vtable = &vtable,
         ._io = self._inner._io,
-        ._lock = self._inner._lock,
     };
 }
 
@@ -79,9 +78,9 @@ pub fn init(
     };
 }
 
-pub fn begin(ptr: *anyopaque) anyerror!Storage.Tx {
-    var self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.begin();
+pub fn acquire(ptr: *anyopaque, key: ?[]const u8) anyerror!Lock.Tx {
+    const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
+    return self._inner.vtable.acquire(self._inner.ptr, key);
 }
 
 // TODO: Figure out do we need to clean up our own or not here
@@ -90,10 +89,10 @@ pub fn deinit(ptr: *anyopaque) void {
     return self._inner.deinit();
 }
 
-pub fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
+pub fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.Object {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     if (self._aof) |aof| {
-        const maybe_exp = try self._inner.getExp(key);
+        const maybe_exp = try self._inner.vtable.getExp(self._inner.ptr, tx, key);
         if (maybe_exp) |exp| {
             if (time.isPastTime(self._inner._io, exp.expires_at)) {
                 var aof_tx = try aof.begin();
@@ -104,7 +103,7 @@ pub fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
                 });
                 errdefer record.abort();
 
-                const is_removed = try self._inner.removeIfExpired(key);
+                const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
                 if (is_removed) {
                     self._persistence_state.recordChange();
                     record.publish();
@@ -116,15 +115,16 @@ pub fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
             }
         }
 
-        return self._inner.get(key);
+        return self._inner.vtable.get(self._inner.ptr, tx, key);
     }
 
-    const is_removed = try self._inner.removeIfExpired(key);
+    const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
     if (is_removed) self._persistence_state.recordChange();
-    return self._inner.get(key);
+
+    return self._inner.vtable.get(self._inner.ptr, tx, key);
 }
 
-pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+pub fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
@@ -132,7 +132,7 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
         const expires_at: ?time.UnixMs = if (options.expires_at) |exp|
             exp
         else if (options.keepttl) blk: {
-            const maybe_exp = try self._inner.getExp(key);
+            const maybe_exp = try self._inner.vtable.getExp(self._inner.ptr, tx, key);
             break :blk if (maybe_exp) |exp| exp.expires_at else null;
         } else null;
 
@@ -147,14 +147,14 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
         } });
         errdefer record.abort();
 
-        const result = try self._inner.put(key, value, options);
+        const result = try self._inner.vtable.put(self._inner.ptr, tx, key, value, options);
         self._persistence_state.recordChange();
         record.publish();
         try aof.flush(time.nowMs(self._io), .{ .mode = .if_required });
         return result;
     }
 
-    const result = try self._inner.put(key, value, options);
+    const result = try self._inner.vtable.put(self._inner.ptr, tx, key, value, options);
     self._persistence_state.recordChange();
     return result;
 }
@@ -162,7 +162,7 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
 // remove returns void meaning it cannot say if anything was actually deleted.
 // DEL for a missing key gets journaled too. DEL on missing key is idempotent on replay. We have to accept this
 // TODO: make report whether or not if removed something or not.
-pub fn remove(ptr: *anyopaque, key: []const u8) anyerror!void {
+pub fn remove(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
@@ -174,40 +174,40 @@ pub fn remove(ptr: *anyopaque, key: []const u8) anyerror!void {
         });
         errdefer record.abort();
 
-        try self._inner.remove(key);
+        try self._inner.vtable.remove(self._inner.ptr, tx, key);
         self._persistence_state.recordChange();
         record.publish();
         try aof.flush(time.nowMs(self._io), .{ .mode = .if_required });
         return;
     }
 
-    try self._inner.remove(key);
+    try self._inner.vtable.remove(self._inner.ptr, tx, key);
     self._persistence_state.recordChange();
 }
 
-pub fn removeIfExpired(ptr: *anyopaque, key: []const u8) anyerror!bool {
+pub fn removeIfExpired(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!bool {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.removeIfExpired(key);
+    return self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
 }
 
-pub fn getExp(ptr: *anyopaque, key: []const u8) anyerror!?entry.ObjectExpiration {
+pub fn getExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.ObjectExpiration {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.getExp(key);
+    return self._inner.vtable.getExp(self._inner.ptr, tx, key);
 }
 
 // TODO: setExp doesn't journal. Harmless today since no command reaches this
 // without also writing a value; EXPIRE/PERSIST/GETEX will need to journal
 // from here once they exist.
-pub fn setExp(ptr: *anyopaque, key: []const u8, exp: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+pub fn setExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, exp: ?time.UnixMs) anyerror!entry.ObjectExpiration {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.setExp(key, exp);
+    return self._inner.vtable.setExp(self._inner.ptr, tx, key, exp);
 }
 
-pub fn tryExpireRandom(ptr: *anyopaque) anyerror!?[]const u8 {
+pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
-        const maybe_key = try self._inner.sampleExpirableKey();
+        const maybe_key = try self._inner.vtable.sampleExpirableKey(self._inner.ptr, tx);
         const key = maybe_key orelse return null;
         errdefer self._allocator.free(key);
 
@@ -222,7 +222,7 @@ pub fn tryExpireRandom(ptr: *anyopaque) anyerror!?[]const u8 {
         });
         errdefer record.abort();
 
-        const is_removed = try self._inner.removeIfExpired(key);
+        const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
         if (!is_removed) {
             record.abort();
             self._allocator.free(key);
@@ -235,35 +235,63 @@ pub fn tryExpireRandom(ptr: *anyopaque) anyerror!?[]const u8 {
         return key;
     }
 
-    const maybe_key = try self._inner.tryExpireRandom();
+    const maybe_key = try self._inner.vtable.tryExpireRandom(self._inner.ptr, tx);
     if (maybe_key != null) self._persistence_state.recordChange();
+
     return maybe_key;
 }
 
-pub fn getExpirableCount(ptr: *anyopaque) u32 {
+pub fn getExpirableCount(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.getExpirableCount();
+    return self._inner.vtable.getExpirableCount(self._inner.ptr, tx);
 }
 
-pub fn sampleExpirableKey(ptr: *anyopaque) anyerror!?[]const u8 {
+pub fn sampleExpirableKey(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.sampleExpirableKey();
+    return self._inner.vtable.sampleExpirableKey(self._inner.ptr, tx);
 }
 
 // TODO: same gap as setExp. PERSIST will need to journal from here.
-pub fn clearExp(ptr: *anyopaque, key: []const u8) anyerror!void {
+pub fn clearExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.clearExp(key);
+    return self._inner.vtable.clearExp(self._inner.ptr, tx, key);
 }
 
-pub fn size(ptr: *anyopaque) u32 {
+pub fn size(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.size();
+    return self._inner.vtable.size(self._inner.ptr, tx);
 }
 
-pub fn forEach(ptr: *anyopaque, ctx: *anyopaque, visit: *const fn (ctx: *anyopaque, key: []const u8, value: object.Object, exp: ?time.UnixMs) anyerror!void) anyerror!void {
+pub fn forEach(ptr: *anyopaque, tx: *const Lock.Tx, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.forEach(ctx, visit);
+    return self._inner.vtable.forEach(self._inner.ptr, tx, ctx, visit);
+}
+
+test "storage rejects transactions from another database or its notifier" {
+    const testing = std.testing;
+    var backend = DefaultStorage.init(testing.io, testing.allocator);
+    const inner = backend.storage();
+    var state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
+    var notifier = NotifierStorage.init(testing.io, testing.allocator, inner, null, &state, 0);
+    const wrapped = notifier.storage();
+    defer wrapped.deinit();
+
+    {
+        var tx = try wrapped.begin("key");
+        defer tx.end();
+
+        try testing.expectError(error.TransactionMismatch, inner.put(&tx, .{ .string = "value" }, .{ .expires_at = null }));
+        try testing.expect(try wrapped.get(&tx) == null);
+    }
+
+    var tx = try inner.beginAll();
+    defer tx.end();
+    try testing.expectError(error.TransactionMismatch, wrapped.size(&tx));
+
+    var other_backend = DefaultStorage.init(testing.io, testing.allocator);
+    const other = other_backend.storage();
+    defer other.deinit();
+    try testing.expectError(error.TransactionMismatch, other.size(&tx));
 }
 
 test "put increments the persistence change count" {
@@ -275,10 +303,10 @@ test "put increments the persistence change count" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("foo");
     defer tx.end();
 
-    _ = try wrapped.put("foo", .{ .string = "bar" }, .{ .expires_at = null });
+    _ = try wrapped.put(&tx, .{ .string = "bar" }, .{ .expires_at = null });
 
     try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());
 }
@@ -292,11 +320,11 @@ test "remove increments the persistence change count" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("foo");
     defer tx.end();
 
-    _ = try wrapped.put("foo", .{ .string = "bar" }, .{ .expires_at = null });
-    try wrapped.remove("foo");
+    _ = try wrapped.put(&tx, .{ .string = "bar" }, .{ .expires_at = null });
+    try wrapped.remove(&tx);
 
     try testing.expectEqual(2, persistence_state.captureSnapshotChangeCount());
 }
@@ -310,15 +338,15 @@ test "a lazy-expiration removal during get increments the persistence change cou
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("expired");
     defer tx.end();
 
-    _ = try wrapped.put("expired", .{ .string = "value" }, .{
+    _ = try wrapped.put(&tx, .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
     try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());
 
-    try testing.expect(try wrapped.get("expired") == null);
+    try testing.expect(try wrapped.get(&tx) == null);
 
     try testing.expectEqual(2, persistence_state.captureSnapshotChangeCount());
 }
@@ -353,10 +381,10 @@ const FailingJournal = struct {
     }
 
     fn flush(_: *anyopaque, _: i64, _: persistence.JournalPersistence.FlushOptions) anyerror!void {}
-    fn bgRewrite(_: *anyopaque, _: []const Storage, _: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
+    fn bgRewrite(_: *anyopaque, _: []const Storage.AllTx, _: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
         return .started;
     }
-    fn dispatchPendingRewrite(_: *anyopaque, _: []const Storage) anyerror!bool {
+    fn dispatchPendingRewrite(_: *anyopaque, _: []const Storage.AllTx) anyerror!bool {
         return false;
     }
     fn dueForRewrite(_: *anyopaque, _: Config) anyerror!bool {
@@ -389,11 +417,11 @@ test "a journal that fails to record a write fails the put" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("foo");
     defer tx.end();
 
-    try testing.expectError(error.TestPrepareRecord, wrapped.put("foo", .{ .string = "bar" }, .{ .expires_at = null }));
-    try testing.expect(try wrapped.get("foo") == null);
+    try testing.expectError(error.TestPrepareRecord, wrapped.put(&tx, .{ .string = "bar" }, .{ .expires_at = null }));
+    try testing.expect(try wrapped.get(&tx) == null);
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
@@ -403,9 +431,9 @@ test "a journal preparation failure leaves a removed key unchanged" {
     var backend = DefaultStorage.init(testing.io, testing.allocator);
     var inner = backend.storage();
     {
-        var tx = try inner.begin();
+        var tx = try inner.begin("foo");
         defer tx.end();
-        _ = try inner.put("foo", .{ .string = "bar" }, .{ .expires_at = null });
+        _ = try inner.put(&tx, .{ .string = "bar" }, .{ .expires_at = null });
     }
 
     var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
@@ -414,11 +442,11 @@ test "a journal preparation failure leaves a removed key unchanged" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("foo");
     defer tx.end();
 
-    try testing.expectError(error.TestPrepareRecord, wrapped.remove("foo"));
-    try testing.expect((try wrapped.get("foo")) != null);
+    try testing.expectError(error.TestPrepareRecord, wrapped.remove(&tx));
+    try testing.expect((try wrapped.get(&tx)) != null);
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
@@ -428,9 +456,9 @@ test "a journal preparation failure leaves a lazy-expired key stored" {
     var backend = DefaultStorage.init(testing.io, testing.allocator);
     var inner = backend.storage();
     {
-        var tx = try inner.begin();
+        var tx = try inner.begin("expired");
         defer tx.end();
-        _ = try inner.put("expired", .{ .string = "value" }, .{
+        _ = try inner.put(&tx, .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
@@ -441,12 +469,12 @@ test "a journal preparation failure leaves a lazy-expired key stored" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.beginAll();
     defer tx.end();
 
-    try testing.expectError(error.TestPrepareRecord, wrapped.get("expired"));
-    try testing.expectEqual(1, wrapped.size());
-    try testing.expectEqual(1, wrapped.getExpirableCount());
+    try testing.expectError(error.TestPrepareRecord, wrapped.getAt(&tx, "expired"));
+    try testing.expectEqual(1, try wrapped.size(&tx));
+    try testing.expectEqual(1, try wrapped.getExpirableCount(&tx));
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
@@ -456,9 +484,9 @@ test "a journal preparation failure leaves an active-expiration key stored" {
     var backend = DefaultStorage.init(testing.io, testing.allocator);
     var inner = backend.storage();
     {
-        var tx = try inner.begin();
+        var tx = try inner.begin("expired");
         defer tx.end();
-        _ = try inner.put("expired", .{ .string = "value" }, .{
+        _ = try inner.put(&tx, .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
@@ -469,12 +497,12 @@ test "a journal preparation failure leaves an active-expiration key stored" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.beginAll();
     defer tx.end();
 
-    try testing.expectError(error.TestPrepareRecord, wrapped.tryExpireRandom());
-    try testing.expectEqual(1, wrapped.size());
-    try testing.expectEqual(1, wrapped.getExpirableCount());
+    try testing.expectError(error.TestPrepareRecord, wrapped.tryExpireRandom(&tx));
+    try testing.expectEqual(1, try wrapped.size(&tx));
+    try testing.expectEqual(1, try wrapped.getExpirableCount(&tx));
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
@@ -484,9 +512,9 @@ test "a journal preparation failure leaves a lazily expired key unchanged" {
     var backend = DefaultStorage.init(testing.io, testing.allocator);
     var inner = backend.storage();
     {
-        var tx = try inner.begin();
+        var tx = try inner.begin("expired");
         defer tx.end();
-        _ = try inner.put("expired", .{ .string = "value" }, .{
+        _ = try inner.put(&tx, .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
@@ -497,12 +525,12 @@ test "a journal preparation failure leaves a lazily expired key unchanged" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.beginAll();
     defer tx.end();
 
-    try testing.expectError(error.TestPrepareRecord, wrapped.get("expired"));
-    try testing.expectEqual(1, wrapped.size());
-    try testing.expectEqual(1, wrapped.getExpirableCount());
+    try testing.expectError(error.TestPrepareRecord, wrapped.getAt(&tx, "expired"));
+    try testing.expectEqual(1, try wrapped.size(&tx));
+    try testing.expectEqual(1, try wrapped.getExpirableCount(&tx));
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
@@ -512,9 +540,9 @@ test "a journal preparation failure leaves an actively expired key unchanged" {
     var backend = DefaultStorage.init(testing.io, testing.allocator);
     var inner = backend.storage();
     {
-        var tx = try inner.begin();
+        var tx = try inner.begin("expired");
         defer tx.end();
-        _ = try inner.put("expired", .{ .string = "value" }, .{
+        _ = try inner.put(&tx, .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
@@ -525,12 +553,12 @@ test "a journal preparation failure leaves an actively expired key unchanged" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.beginAll();
     defer tx.end();
 
-    try testing.expectError(error.TestPrepareRecord, wrapped.tryExpireRandom());
-    try testing.expectEqual(1, wrapped.size());
-    try testing.expectEqual(1, wrapped.getExpirableCount());
+    try testing.expectError(error.TestPrepareRecord, wrapped.tryExpireRandom(&tx));
+    try testing.expectEqual(1, try wrapped.size(&tx));
+    try testing.expectEqual(1, try wrapped.getExpirableCount(&tx));
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
@@ -550,13 +578,13 @@ test "a read that finds no expired key does not increment the dirty count" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("foo");
     defer tx.end();
 
-    _ = try wrapped.put("foo", .{ .string = "bar" }, .{ .expires_at = null });
+    _ = try wrapped.put(&tx, .{ .string = "bar" }, .{ .expires_at = null });
     try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());
 
-    _ = try wrapped.get("foo");
+    _ = try wrapped.get(&tx);
 
     try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());
 }
@@ -615,10 +643,10 @@ const RecordingJournal = struct {
         self.last_flush_mode = options.mode;
         if (self.fail_flush) return error.TestFlushSource;
     }
-    fn bgRewrite(_: *anyopaque, _: []const Storage, _: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
+    fn bgRewrite(_: *anyopaque, _: []const Storage.AllTx, _: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
         return .started;
     }
-    fn dispatchPendingRewrite(_: *anyopaque, _: []const Storage) anyerror!bool {
+    fn dispatchPendingRewrite(_: *anyopaque, _: []const Storage.AllTx) anyerror!bool {
         return false;
     }
     fn dueForRewrite(_: *anyopaque, _: Config) anyerror!bool {
@@ -642,13 +670,13 @@ test "mutations request a required flush after publication and stay applied on f
         lazy_expiration,
         active_expiration,
 
-        fn apply(self: @This(), wrapped: Storage) !void {
+        fn apply(self: @This(), wrapped: Storage, tx: *const Storage.AllTx) !void {
             switch (self) {
-                .put => _ = try wrapped.put("foo", .{ .string = "bar" }, .{ .expires_at = null }),
-                .remove => try wrapped.remove("foo"),
-                .lazy_expiration => try testing.expect(try wrapped.get("foo") == null),
+                .put => _ = try wrapped.putAt(tx, "foo", .{ .string = "bar" }, .{ .expires_at = null }),
+                .remove => try wrapped.removeAt(tx, "foo"),
+                .lazy_expiration => try testing.expect(try wrapped.getAt(tx, "foo") == null),
                 .active_expiration => {
-                    const removed_key = try wrapped.tryExpireRandom();
+                    const removed_key = try wrapped.tryExpireRandom(tx);
                     defer if (removed_key) |key| testing.allocator.free(key);
                     try testing.expect(removed_key != null);
                     try testing.expectEqualStrings("foo", removed_key.?);
@@ -669,19 +697,25 @@ test "mutations request a required flush after publication and stay applied on f
             const wrapped = notifier.storage();
             defer wrapped.deinit();
 
-            var tx = try wrapped.begin();
-            defer tx.end();
-
             const expires_at: ?time.UnixMs = switch (mutation) {
                 .lazy_expiration, .active_expiration => time.nowMs(testing.io) - 1,
                 .put, .remove => null,
             };
-            _ = try inner.put("foo", .{ .string = "old" }, .{ .expires_at = expires_at });
+            {
+                var seed = try inner.begin("foo");
+                defer seed.end();
+                _ = try inner.put(&seed, .{ .string = "old" }, .{ .expires_at = expires_at });
+            }
 
-            if (fail_flush) {
-                try testing.expectError(error.TestFlushSource, mutation.apply(wrapped));
-            } else {
-                try mutation.apply(wrapped);
+            {
+                var tx = try wrapped.beginAll();
+                defer tx.end();
+
+                if (fail_flush) {
+                    try testing.expectError(error.TestFlushSource, mutation.apply(wrapped, &tx));
+                } else {
+                    try mutation.apply(wrapped, &tx);
+                }
             }
 
             try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());
@@ -691,12 +725,14 @@ test "mutations request a required flush after publication and stay applied on f
             try testing.expectEqual(0, recording_journal.abort_count);
             try testing.expectEqual(.if_required, recording_journal.last_flush_mode.?);
 
+            var stored_tx = try inner.beginAll();
+            defer stored_tx.end();
             if (mutation == .put) {
-                const stored = (try inner.get("foo")).?;
+                const stored = (try inner.getAt(&stored_tx, "foo")).?;
                 try testing.expectEqualStrings("bar", stored.value.string);
             } else {
-                try testing.expectEqual(0, inner.size());
-                try testing.expectEqual(0, inner.getExpirableCount());
+                try testing.expectEqual(0, try inner.size(&stored_tx));
+                try testing.expectEqual(0, try inner.getExpirableCount(&stored_tx));
             }
         }
     }
@@ -719,12 +755,12 @@ test "KEEPTTL over an existing expiry journals the existing absolute expiry" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("k");
     defer tx.end();
 
     const expires_at = time.nowMs(testing.io) + 100_000;
-    _ = try wrapped.put("k", .{ .string = "v1" }, .{ .expires_at = expires_at });
-    _ = try wrapped.put("k", .{ .string = "v2" }, .{ .expires_at = null, .keepttl = true });
+    _ = try wrapped.put(&tx, .{ .string = "v1" }, .{ .expires_at = expires_at });
+    _ = try wrapped.put(&tx, .{ .string = "v2" }, .{ .expires_at = null, .keepttl = true });
 
     switch (recording_journal.last_event.?) {
         .put => |put_event| try testing.expectEqual(expires_at, put_event.expires_at),
@@ -749,11 +785,11 @@ test "remove journals a DEL" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.begin("foo");
     defer tx.end();
 
-    _ = try wrapped.put("foo", .{ .string = "bar" }, .{ .expires_at = null });
-    try wrapped.remove("foo");
+    _ = try wrapped.put(&tx, .{ .string = "bar" }, .{ .expires_at = null });
+    try wrapped.remove(&tx);
 
     switch (recording_journal.last_event.?) {
         .remove => |remove_event| try testing.expectEqualStrings("foo", remove_event.key),
@@ -778,15 +814,15 @@ test "an active-expiration removal journals a DEL and increments the dirty count
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.beginAll();
     defer tx.end();
 
-    _ = try wrapped.put("expired", .{ .string = "value" }, .{
+    _ = try wrapped.putAt(&tx, "expired", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
     try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());
 
-    const removed_key = try wrapped.tryExpireRandom();
+    const removed_key = try wrapped.tryExpireRandom(&tx);
     try testing.expect(removed_key != null);
     defer testing.allocator.free(removed_key.?);
 
@@ -815,16 +851,16 @@ test "reading and sampling a live key do not publish or flush another record" {
     var wrapped = notifier.storage();
     defer wrapped.deinit();
 
-    var tx = try wrapped.begin();
+    var tx = try wrapped.beginAll();
     defer tx.end();
 
-    _ = try wrapped.put("alive", .{ .string = "value" }, .{
+    _ = try wrapped.putAt(&tx, "alive", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) + 100_000,
     });
     try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());
 
-    try testing.expect(try wrapped.get("alive") != null);
-    const removed_key = try wrapped.tryExpireRandom();
+    try testing.expect(try wrapped.getAt(&tx, "alive") != null);
+    const removed_key = try wrapped.tryExpireRandom(&tx);
     try testing.expect(removed_key == null);
 
     try testing.expectEqual(1, persistence_state.captureSnapshotChangeCount());

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Lock = @import("../lock.zig");
 const Snapshot = @import("snapshot_interface.zig");
 const object = @import("../object.zig");
 const time = @import("../time.zig");
@@ -36,9 +37,9 @@ test "load does nothing when no .kgc file exists yet" {
     var backend_instance = try init(testing.io, testing.allocator, &persistence_state, "missing-on-purpose.kgc");
     try backend_instance.snapshot().load(&.{backend_storage});
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
-    try testing.expectEqual(0, backend_storage.size());
+    try testing.expectEqual(0, try backend_storage.size(&tx));
 }
 
 test "load rejects a file that isn't a valid .kgc dump" {
@@ -81,27 +82,29 @@ test "a successful save replaces the previous snapshot" {
     var backend_instance = try init(testing.io, testing.allocator, &persistence_state, path);
 
     {
-        var tx = try source_storage.begin();
+        var tx = try source_storage.beginAll();
         defer tx.end();
-        _ = try source_storage.put("key", .{ .string = "old" }, .{ .expires_at = null });
+        _ = try source_storage.putAt(&tx, "key", .{ .string = "old" }, .{ .expires_at = null });
+
+        try backend_instance.snapshot().save(&.{tx});
     }
-    try backend_instance.snapshot().save(&.{source_storage});
 
     {
-        var tx = try source_storage.begin();
+        var tx = try source_storage.beginAll();
         defer tx.end();
-        _ = try source_storage.put("key", .{ .string = "new" }, .{ .expires_at = null });
+        _ = try source_storage.putAt(&tx, "key", .{ .string = "new" }, .{ .expires_at = null });
+
+        try backend_instance.snapshot().save(&.{tx});
     }
-    try backend_instance.snapshot().save(&.{source_storage});
 
     var restored = DefaultStorage.init(testing.io, testing.allocator);
     var restored_storage = restored.storage();
     defer restored_storage.deinit();
     try backend_instance.snapshot().load(&.{restored_storage});
 
-    var tx = try restored_storage.begin();
+    var tx = try restored_storage.begin("key");
     defer tx.end();
-    const loaded = try restored_storage.get("key") orelse return error.TestUnexpectedResult;
+    const loaded = try restored_storage.get(&tx) orelse return error.TestUnexpectedResult;
     switch (loaded.value) {
         .string => |value| try testing.expectEqualStrings("new", value),
     }
@@ -221,27 +224,39 @@ test "storage visitor failure keeps the previous snapshot and removes encoder st
     var data_storage = storage_backend.storage();
     defer data_storage.deinit();
     {
-        var tx = try data_storage.begin();
+        var tx = try data_storage.begin("key");
         defer tx.end();
-        _ = try data_storage.put("key", .{ .string = "old" }, .{ .expires_at = null });
+        _ = try data_storage.put(&tx, .{ .string = "old" }, .{ .expires_at = null });
     }
 
     var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
     var backend_instance = try init(testing.io, testing.allocator, &persistence_state, path);
-    try backend_instance.snapshot().save(&.{data_storage});
+    {
+        var tx = try data_storage.beginAll();
+        defer tx.end();
+
+        try backend_instance.snapshot().save(&.{tx});
+    }
+
     const previous = try cwd.readFileAlloc(testing.io, path, testing.allocator, .unlimited);
     defer testing.allocator.free(previous);
 
     var failing_vtable = data_storage.vtable.*;
     failing_vtable.forEach = struct {
-        fn fail(_: *anyopaque, _: *anyopaque, _: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void) anyerror!void {
+        fn fail(_: *anyopaque, _: *const Lock.Tx, _: *anyopaque, _: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void) anyerror!void {
             return error.TestStorageVisit;
         }
     }.fail;
     var failing_storage = data_storage;
     failing_storage.vtable = &failing_vtable;
 
-    try testing.expectError(error.TestStorageVisit, backend_instance.snapshot().save(&.{failing_storage}));
+    {
+        var tx = try failing_storage.beginAll();
+        defer tx.end();
+
+        try testing.expectError(error.TestStorageVisit, backend_instance.snapshot().save(&.{tx}));
+    }
+
     try testing.expect(backend_instance._encoder == null);
     const current = try cwd.readFileAlloc(testing.io, path, testing.allocator, .unlimited);
     defer testing.allocator.free(current);
@@ -278,9 +293,9 @@ fn expectBackgroundSaveFailure(mode: @import("child_test_helpers.zig").ChildLogg
     var data_storage = storage_backend.storage();
     defer data_storage.deinit();
     {
-        var tx = try data_storage.begin();
+        var tx = try data_storage.begin("key");
         defer tx.end();
-        _ = try data_storage.put("key", .{ .string = "value" }, .{ .expires_at = null });
+        _ = try data_storage.put(&tx, .{ .string = "value" }, .{ .expires_at = null });
     }
     var failing_vtable = data_storage.vtable.*;
     failing_vtable.forEach = child_tests.failVisit;
@@ -301,9 +316,9 @@ fn expectBackgroundSaveFailure(mode: @import("child_test_helpers.zig").ChildLogg
     defer child_tests.cleanUpChild(&state, .kgc);
 
     {
-        var tx = try data_storage.begin();
+        var tx = try failing_storage.beginAll();
         defer tx.end();
-        try testing.expectEqual(PersistenceState.BackgroundStartOutcome.started, try backend.snapshot().bgsave(&.{failing_storage}, .automatic));
+        try testing.expectEqual(PersistenceState.BackgroundStartOutcome.started, try backend.snapshot().bgsave(&.{tx}, .automatic));
     }
     try child_tests.expectFailedChild(&state, .kgc);
     try testing.expect(state._in_flight_kgc_save == null);
@@ -348,9 +363,9 @@ test "loading an out-of-range database preserves the decoder visitor error" {
     var backend_instance = try init(testing.io, testing.allocator, &persistence_state, path);
 
     try testing.expectError(error.InvalidDbIndex, backend_instance.snapshot().load(&.{data_storage}));
-    var tx = try data_storage.begin();
+    var tx = try data_storage.beginAll();
     defer tx.end();
-    try testing.expectEqual(0, data_storage.size());
+    try testing.expectEqual(0, try data_storage.size(&tx));
 }
 
 test "file operation failures preserve source errors and the previous snapshot" {
@@ -441,9 +456,9 @@ test "snapshot read returns its file source error" {
     defer data_storage.deinit();
 
     try testing.expectError(error.AccessDenied, backend_instance.snapshot().load(&.{data_storage}));
-    var tx = try data_storage.begin();
+    var tx = try data_storage.beginAll();
     defer tx.end();
-    try testing.expectEqual(0, data_storage.size());
+    try testing.expectEqual(0, try data_storage.size(&tx));
 }
 
 test "successful automatic background save clears cooldown and produces a loadable snapshot" {
@@ -455,9 +470,9 @@ test "successful automatic background save clears cooldown and produces a loadab
     defer backend_storage.deinit();
 
     {
-        var tx = try backend_storage.begin();
+        var tx = try backend_storage.begin("foo");
         defer tx.end();
-        _ = try backend_storage.put("foo", .{ .string = "bar" }, .{ .expires_at = null });
+        _ = try backend_storage.put(&tx, .{ .string = "bar" }, .{ .expires_at = null });
     }
 
     var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
@@ -470,9 +485,9 @@ test "successful automatic background save clears cooldown and produces a loadab
         persistence_state.startBgsaveCooldown(failure_ms);
     }
     {
-        var tx = try backend_storage.begin();
+        var tx = try backend_storage.beginAll();
         defer tx.end();
-        _ = try backend_instance.snapshot().bgsave(&.{backend_storage}, .automatic);
+        _ = try backend_instance.snapshot().bgsave(&.{tx}, .automatic);
     }
     {
         var state_tx = try persistence_state.begin();
@@ -505,9 +520,9 @@ test "successful automatic background save clears cooldown and produces a loadab
 
     try backend_instance.snapshot().load(&.{fresh_storage});
 
-    var tx = try fresh_storage.begin();
+    var tx = try fresh_storage.begin("foo");
     defer tx.end();
-    const loaded = try fresh_storage.get("foo") orelse return error.TestUnexpectedResult;
+    const loaded = try fresh_storage.get(&tx) orelse return error.TestUnexpectedResult;
     switch (loaded.value) {
         .string => |str| try testing.expectEqualStrings("bar", str),
     }

@@ -1004,9 +1004,9 @@ fn expectBackgroundRewriteFailure(comptime mode: @import("child_test_helpers.zig
             var data_storage = storage_backend.storage();
             defer data_storage.deinit();
             {
-                var tx = try data_storage.begin();
+                var tx = try data_storage.begin("key");
                 defer tx.end();
-                _ = try data_storage.put("key", .{ .string = "value" }, .{ .expires_at = null });
+                _ = try data_storage.put(&tx, .{ .string = "value" }, .{ .expires_at = null });
             }
             var failing_vtable = data_storage.vtable.*;
             failing_vtable.forEach = child_tests.failVisit;
@@ -1027,11 +1027,11 @@ fn expectBackgroundRewriteFailure(comptime mode: @import("child_test_helpers.zig
             defer child_tests.cleanUpChild(&state, .aof);
 
             {
-                var storage_tx = try data_storage.begin();
+                var storage_tx = try failing_storage.beginAll();
                 defer storage_tx.end();
                 var journal_tx = try backend.journal().begin();
                 defer journal_tx.end();
-                try testing.expectEqual(PersistenceState.BackgroundStartOutcome.started, try backend.journal().bgRewrite(&.{failing_storage}, .manual));
+                try testing.expectEqual(PersistenceState.BackgroundStartOutcome.started, try backend.journal().bgRewrite(&.{storage_tx}, .manual));
             }
             try child_tests.expectFailedChild(&state, .aof);
             try testing.expect(state._in_flight_aof_rewrite == null);

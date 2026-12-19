@@ -341,10 +341,10 @@ const FinishRewriteJournal = struct {
         self.last_flush_ms = now_ms;
         if (self.fail_flush) return error.TestFlushSource;
     }
-    fn bgRewrite(_: *anyopaque, _: []const storage.Interface, _: store.Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
+    fn bgRewrite(_: *anyopaque, _: []const storage.Interface.AllTx, _: store.Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
         return .started;
     }
-    fn dispatchPendingRewrite(_: *anyopaque, _: []const storage.Interface) anyerror!bool {
+    fn dispatchPendingRewrite(_: *anyopaque, _: []const storage.Interface.AllTx) anyerror!bool {
         return false;
     }
     fn dueForRewrite(_: *anyopaque, _: Config) anyerror!bool {

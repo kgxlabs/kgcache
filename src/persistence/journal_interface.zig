@@ -97,8 +97,8 @@ pub const Record = struct {
 pub const VTable = struct {
     prepareRecord: *const fn (*anyopaque, WriteEvent) anyerror!Record,
     flush: *const fn (*anyopaque, i64, FlushOptions) anyerror!void,
-    bgRewrite: *const fn (*anyopaque, []const Storage, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome,
-    dispatchPendingRewrite: *const fn (*anyopaque, []const Storage) anyerror!bool,
+    bgRewrite: *const fn (*anyopaque, []const Storage.AllTx, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome,
+    dispatchPendingRewrite: *const fn (*anyopaque, []const Storage.AllTx) anyerror!bool,
     dueForRewrite: *const fn (*anyopaque, Config) anyerror!bool,
     finishRewrite: *const fn (*anyopaque, PersistenceState.ReapResult) anyerror!void,
     getRewriteResolution: *const fn (*anyopaque) RewriteResolution,
@@ -129,12 +129,12 @@ pub fn flush(self: JournalPersistence, now_ms: i64, options: FlushOptions) anyer
     return self.vtable.flush(self.ptr, now_ms, options);
 }
 
-pub fn bgRewrite(self: JournalPersistence, storages: []const Storage, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
-    return self.vtable.bgRewrite(self.ptr, storages, origin);
+pub fn bgRewrite(self: JournalPersistence, sessions: []const Storage.AllTx, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
+    return self.vtable.bgRewrite(self.ptr, sessions, origin);
 }
 
-pub fn dispatchPendingRewrite(self: JournalPersistence, storages: []const Storage) anyerror!bool {
-    return self.vtable.dispatchPendingRewrite(self.ptr, storages);
+pub fn dispatchPendingRewrite(self: JournalPersistence, sessions: []const Storage.AllTx) anyerror!bool {
+    return self.vtable.dispatchPendingRewrite(self.ptr, sessions);
 }
 
 pub fn dueForRewrite(self: JournalPersistence, config: Config) anyerror!bool {
