@@ -403,11 +403,11 @@ test "invalid SET options preserve existing values and expiration and do not cre
             defer if (missing_value) |*value| value.deinit();
             try testing.expect(missing_value == null);
 
-            var tx = try storage.begin();
+            var tx = try storage.beginAll();
             defer tx.end();
-            const expiration = try storage.getExp("key") orelse return error.TestUnexpectedResult;
+            const expiration = try storage.getExpAt(&tx, "key") orelse return error.TestUnexpectedResult;
             try testing.expectEqual(original_expiry, expiration.expires_at);
-            try testing.expect(try storage.getExp("missing") == null);
+            try testing.expect(try storage.getExpAt(&tx, "missing") == null);
         }
     }
 }

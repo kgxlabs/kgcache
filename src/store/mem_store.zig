@@ -57,10 +57,10 @@ const vtable = Store.VTable{
 pub fn get(ptr: *anyopaque, key: []const u8, db_index: u32) anyerror!?object.Owned {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
     const storage = self._storages[db_index];
-    var tx = try storage.begin();
+    var tx = try storage.begin(key);
     defer tx.end();
 
-    const maybe_value = try storage.get(key);
+    const maybe_value = try storage.get(&tx);
     const value = maybe_value orelse return null;
     return try object.Owned.clone(self._allocator, value.value);
 }
@@ -76,10 +76,10 @@ pub fn set(ptr: *anyopaque, req: Request.SetRequest, db_index: u32) anyerror!Sto
 
     try validateCondition(req.condition);
 
-    var tx = try storage.begin();
+    var tx = try storage.begin(req.key);
     defer tx.end();
 
-    const existing_entry = try storage.get(req.key);
+    const existing_entry = try storage.get(&tx);
     if (existing_entry != null and shouldSkipIfExist(req.condition)) {
         return .{
             .outcome = .not_applied,
@@ -101,7 +101,7 @@ pub fn set(ptr: *anyopaque, req: Request.SetRequest, db_index: u32) anyerror!Sto
     );
     errdefer if (response) |*value| value.deinit();
 
-    _ = try storage.put(req.key, .{
+    _ = try storage.put(&tx, .{
         .string = req.value,
     }, .{
         .expires_at = req.expires_at,
@@ -118,11 +118,11 @@ pub fn remove(ptr: *anyopaque, key: []const u8, db_index: u32) anyerror!Store.Re
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
     const storage = self._storages[db_index];
 
-    var tx = try storage.begin();
+    var tx = try storage.begin(key);
     defer tx.end();
 
-    const existed = try storage.get(key);
-    try storage.remove(key);
+    const existed = try storage.get(&tx);
+    try storage.remove(&tx);
 
     return .{
         .outcome = if (existed != null) .applied else .not_applied,
@@ -134,10 +134,10 @@ pub fn dbsize(ptr: *anyopaque, db_index: u32) anyerror!u32 {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
     const storage = self._storages[db_index];
 
-    var tx = try storage.begin();
+    var tx = try storage.beginAll();
     defer tx.end();
 
-    return storage.size();
+    return storage.size(&tx);
 }
 
 pub fn numDatabases(ptr: *anyopaque) u32 {
@@ -148,79 +148,52 @@ pub fn numDatabases(ptr: *anyopaque) u32 {
 pub fn save(ptr: *anyopaque) anyerror!void {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
 
-    const sessions = try self.beginStorageSessions();
-    defer self.endStorageSessions(sessions);
+    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, sessions);
 
-    try self._kgc.save(self._storages);
+    try self._kgc.save(sessions);
 }
 
 pub fn bgsave(ptr: *anyopaque, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
 
-    const sessions = try self.beginStorageSessions();
-    defer self.endStorageSessions(sessions);
+    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, sessions);
 
-    return self._kgc.bgsave(self._storages, origin);
+    return self._kgc.bgsave(sessions, origin);
 }
 
 pub fn bgrewriteaof(ptr: *anyopaque, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
     const aof = self._aof orelse return error.AofDisabled;
 
-    const sessions = try self.beginStorageSessions();
-    defer self.endStorageSessions(sessions);
+    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, sessions);
 
     var aof_tx = try aof.begin();
     defer aof_tx.end();
 
-    return aof.bgRewrite(self._storages, origin);
+    return aof.bgRewrite(sessions, origin);
 }
 
 pub fn dispatchPendingBgsave(ptr: *anyopaque) anyerror!bool {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
-    const sessions = try self.beginStorageSessions();
-    defer self.endStorageSessions(sessions);
+    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, sessions);
 
-    return self._kgc.dispatchPendingSave(self._storages);
+    return self._kgc.dispatchPendingSave(sessions);
 }
 
 pub fn dispatchPendingAofRewrite(ptr: *anyopaque) anyerror!bool {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
     const aof = self._aof orelse return false;
-    const sessions = try self.beginStorageSessions();
-    defer self.endStorageSessions(sessions);
+    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, sessions);
 
     var aof_tx = try aof.begin();
     defer aof_tx.end();
 
-    return aof.dispatchPendingRewrite(self._storages);
-}
-
-fn beginStorageSessions(self: *MemoryStore) ![]Storage.Tx {
-    const sessions = try self._allocator.alloc(Storage.Tx, self._storages.len);
-    errdefer self._allocator.free(sessions);
-
-    var count: usize = 0;
-    errdefer while (count > 0) {
-        count -= 1;
-        sessions[count].end();
-    };
-
-    for (self._storages) |storage| {
-        sessions[count] = try storage.begin();
-        count += 1;
-    }
-
-    return sessions;
-}
-
-fn endStorageSessions(self: *MemoryStore, sessions: []Storage.Tx) void {
-    var count = sessions.len;
-    while (count > 0) {
-        count -= 1;
-        sessions[count].end();
-    }
-    self._allocator.free(sessions);
+    return aof.dispatchPendingRewrite(sessions);
 }
 
 fn shouldSkipIfExist(maybe_condition: ?Request.SetCondition) bool {

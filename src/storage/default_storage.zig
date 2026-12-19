@@ -22,14 +22,12 @@ const Expirables = std.ArrayList(entry.ObjectExpiration);
 
 _allocator: std.mem.Allocator,
 _io: std.Io,
-// NOTE: Multi-db callers must acquire in ascending index order:
-// databases[1].begin(), then databases[3].begin().
 _lock: Lock,
 _entry_map: EntryObjectMap,
 _expirables: Expirables,
 
 const vtable: Storage.VTable = .{
-    .begin = begin,
+    .acquire = acquire,
     .get = get,
     .put = put,
     .remove = remove,
@@ -50,7 +48,6 @@ pub fn storage(self: *DefaultStorage) Storage {
         .ptr = self,
         .vtable = &vtable,
         ._io = self._io,
-        ._lock = &self._lock,
     };
 }
 
@@ -67,8 +64,8 @@ pub fn init(
     };
 }
 
-pub fn begin(ptr: *anyopaque) anyerror!Storage.Tx {
-    var self: *DefaultStorage = @ptrCast(@alignCast(ptr));
+pub fn acquire(ptr: *anyopaque, _: ?[]const u8) anyerror!Lock.Tx {
+    const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     return self._lock.begin();
 }
 
@@ -100,10 +97,10 @@ pub fn deinit(ptr: *anyopaque) void {
 // already-observable `removeIfExpired` first, then delegate the plain
 // lookup to this `get`, so the lazy-expiration delete goes through the same
 // notification path a `DEL` would.
-pub fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
+pub fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.Object {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
 
-    const is_removed = removeByKey(self, key, .expired_only);
+    const is_removed = removeByKey(self, tx, key, .expired_only);
     if (is_removed) {
         return null;
     }
@@ -113,7 +110,7 @@ pub fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
     return value;
 }
 
-pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+pub fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     const string_value = switch (value) {
         .string => |string| string,
@@ -128,7 +125,7 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
         // no expiration set and no existing expiration
         // only update if keepttl is false
         if (options.expires_at == null and existing.exp_index != null and !options.keepttl) {
-            swapRemoveExpiration(self, existing);
+            swapRemoveExpiration(self, tx, existing);
             existing.exp_index = null;
         }
 
@@ -191,37 +188,37 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
     return entry_object;
 }
 
-pub fn remove(ptr: *anyopaque, key: []const u8) anyerror!void {
+pub fn remove(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
-    _ = removeByKey(self, key, .unconditional);
+    _ = removeByKey(self, tx, key, .unconditional);
     return;
 }
 
-pub fn removeIfExpired(ptr: *anyopaque, key: []const u8) anyerror!bool {
+pub fn removeIfExpired(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!bool {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
-    return removeByKey(self, key, .expired_only);
+    return removeByKey(self, tx, key, .expired_only);
 }
 
-pub fn getExp(ptr: *anyopaque, key: []const u8) anyerror!?entry.ObjectExpiration {
+pub fn getExp(ptr: *anyopaque, _: *const Lock.Tx, key: []const u8) anyerror!?entry.ObjectExpiration {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     const existing = self._entry_map.get(key) orelse return null;
     const index = existing.exp_index orelse return null;
     return self._expirables.items[index];
 }
 
-pub fn setExp(_: *anyopaque, _: []const u8, _: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+pub fn setExp(_: *anyopaque, _: *const Lock.Tx, _: []const u8, _: ?time.UnixMs) anyerror!entry.ObjectExpiration {
     return entry.ObjectExpiration{
         .key = "foo",
         .expires_at = 1785000509089,
     };
 }
 
-pub fn tryExpireRandom(ptr: *anyopaque) anyerror!?[]const u8 {
+pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
-    const owned_key = try sampleExpirableKey(ptr) orelse return null;
+    const owned_key = try sampleExpirableKey(ptr, tx) orelse return null;
     errdefer self._allocator.free(owned_key);
 
-    const was_removed = self.removeByKey(owned_key, .expired_only);
+    const was_removed = self.removeByKey(tx, owned_key, .expired_only);
     if (!was_removed) {
         self._allocator.free(owned_key);
         return null;
@@ -230,7 +227,7 @@ pub fn tryExpireRandom(ptr: *anyopaque) anyerror!?[]const u8 {
     return owned_key;
 }
 
-pub fn sampleExpirableKey(ptr: *anyopaque) anyerror!?[]const u8 {
+pub fn sampleExpirableKey(ptr: *anyopaque, _: *const Lock.Tx) anyerror!?[]const u8 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     if (self._expirables.items.len == 0) {
         return null;
@@ -248,16 +245,16 @@ pub fn sampleExpirableKey(ptr: *anyopaque) anyerror!?[]const u8 {
     return try self._allocator.dupe(u8, self._expirables.items[random_index].key);
 }
 
-pub fn getExpirableCount(ptr: *anyopaque) u32 {
+pub fn getExpirableCount(ptr: *anyopaque, _: *const Lock.Tx) u32 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     return @intCast(self._expirables.items.len);
 }
 
-pub fn clearExp(_: *anyopaque, _: []const u8) anyerror!void {
+pub fn clearExp(_: *anyopaque, _: *const Lock.Tx, _: []const u8) anyerror!void {
     return;
 }
 
-pub fn forEach(ptr: *anyopaque, ctx: *anyopaque, visit: *const fn (ctx: *anyopaque, key: []const u8, value: object.Object, exp: ?time.UnixMs) anyerror!void) anyerror!void {
+pub fn forEach(ptr: *anyopaque, _: *const Lock.Tx, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
 
     var iterator = self._entry_map.iterator();
@@ -274,6 +271,7 @@ pub fn forEach(ptr: *anyopaque, ctx: *anyopaque, visit: *const fn (ctx: *anyopaq
             // Eviction itself stays the job of the normal expire paths; we
             // just skip it here rather than remove it.
             if (time.isPastTime(self._io, expires_at)) continue;
+
             exp = expires_at;
         }
 
@@ -281,14 +279,14 @@ pub fn forEach(ptr: *anyopaque, ctx: *anyopaque, visit: *const fn (ctx: *anyopaq
     }
 }
 
-pub fn size(ptr: *anyopaque) u32 {
+pub fn size(ptr: *anyopaque, _: *const Lock.Tx) u32 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     return @intCast(self._entry_map.count());
 }
 
 // TODO: The only reason we return bool from this function is to support get method
 // Find a way to support get method without exposing bool
-fn removeByKey(self: *DefaultStorage, key: []const u8, mode: Storage.RemovalMode) bool {
+fn removeByKey(self: *DefaultStorage, tx: *const Lock.Tx, key: []const u8, mode: Storage.RemovalMode) bool {
     const entry_object = self._entry_map.getPtr(key) orelse return false;
 
     if (mode == .expired_only) {
@@ -299,7 +297,7 @@ fn removeByKey(self: *DefaultStorage, key: []const u8, mode: Storage.RemovalMode
         if (!time.isPastTime(self._io, expirable.expires_at)) return false;
     }
 
-    swapRemoveExpiration(self, entry_object);
+    swapRemoveExpiration(self, tx, entry_object);
 
     const removed = self._entry_map.fetchRemove(key) orelse unreachable;
     self._allocator.free(removed.key);
@@ -313,7 +311,7 @@ fn removeByKey(self: *DefaultStorage, key: []const u8, mode: Storage.RemovalMode
 
 // Move the last item to index and overwrite it and then pop the last item hole
 // NOTE: This is not a actual swap but rather make the hole and pop it
-fn swapRemoveExpiration(self: *DefaultStorage, entry_object: *entry.Object) void {
+fn swapRemoveExpiration(self: *DefaultStorage, _: *const Lock.Tx, entry_object: *entry.Object) void {
     const index = entry_object.exp_index orelse return;
     const last_index = self._expirables.items.len - 1;
 
@@ -339,10 +337,10 @@ test "tryExpireRandom returns null when no entries have an expiration" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    try testing.expect(try backend_storage.tryExpireRandom() == null);
+    try testing.expect(try backend_storage.tryExpireRandom(&tx) == null);
 }
 
 test "tryExpireRandom returns an owned copy of the removed key" {
@@ -352,18 +350,18 @@ test "tryExpireRandom returns an owned copy of the removed key" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.put("expiring", .{ .string = "value" }, .{
+    _ = try backend_storage.putAt(&tx, "expiring", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
 
-    const removed_key = try backend_storage.tryExpireRandom() orelse return error.TestUnexpectedResult;
+    const removed_key = try backend_storage.tryExpireRandom(&tx) orelse return error.TestUnexpectedResult;
     defer testing.allocator.free(removed_key);
 
     try testing.expectEqualStrings("expiring", removed_key);
-    try testing.expectEqual(0, backend_storage.size());
+    try testing.expectEqual(0, try backend_storage.size(&tx));
 }
 
 test "size counts all stored entries, not just expirable ones" {
@@ -373,15 +371,15 @@ test "size counts all stored entries, not just expirable ones" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.put("persistent", .{ .string = "value" }, .{ .expires_at = null });
-    _ = try backend_storage.put("expiring", .{ .string = "value" }, .{
+    _ = try backend_storage.putAt(&tx, "persistent", .{ .string = "value" }, .{ .expires_at = null });
+    _ = try backend_storage.putAt(&tx, "expiring", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) + 1_000,
     });
 
-    try testing.expectEqual(2, backend_storage.size());
+    try testing.expectEqual(2, try backend_storage.size(&tx));
 }
 
 test "unconditional removal deletes a persistent entry" {
@@ -391,15 +389,15 @@ test "unconditional removal deletes a persistent entry" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.put("persistent", .{ .string = "value" }, .{ .expires_at = null });
-    try backend_storage.remove("persistent");
+    _ = try backend_storage.putAt(&tx, "persistent", .{ .string = "value" }, .{ .expires_at = null });
+    try backend_storage.removeAt(&tx, "persistent");
 
-    try testing.expect(try backend_storage.get("persistent") == null);
-    try testing.expectEqual(0, backend_storage.size());
-    try testing.expectEqual(0, backend_storage.getExpirableCount());
+    try testing.expect(try backend_storage.getAt(&tx, "persistent") == null);
+    try testing.expectEqual(0, try backend_storage.size(&tx));
+    try testing.expectEqual(0, try backend_storage.getExpirableCount(&tx));
 }
 
 test "removing an expiration keeps the moved entry index valid" {
@@ -409,20 +407,20 @@ test "removing an expiration keeps the moved entry index valid" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
     const expires_at = time.nowMs(testing.io) + 60_000;
-    _ = try backend_storage.put("first", .{ .string = "one" }, .{ .expires_at = expires_at });
-    _ = try backend_storage.put("second", .{ .string = "two" }, .{ .expires_at = expires_at });
+    _ = try backend_storage.putAt(&tx, "first", .{ .string = "one" }, .{ .expires_at = expires_at });
+    _ = try backend_storage.putAt(&tx, "second", .{ .string = "two" }, .{ .expires_at = expires_at });
 
-    try backend_storage.remove("first");
-    _ = try backend_storage.put("second", .{ .string = "updated" }, .{ .expires_at = expires_at + 1 });
+    try backend_storage.removeAt(&tx, "first");
+    _ = try backend_storage.putAt(&tx, "second", .{ .string = "updated" }, .{ .expires_at = expires_at + 1 });
 
-    const second = try backend_storage.get("second") orelse return error.TestUnexpectedResult;
+    const second = try backend_storage.getAt(&tx, "second") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("updated", second.value.string);
-    try testing.expectEqual(1, backend_storage.size());
-    try testing.expectEqual(1, backend_storage.getExpirableCount());
+    try testing.expectEqual(1, try backend_storage.size(&tx));
+    try testing.expectEqual(1, try backend_storage.getExpirableCount(&tx));
 }
 
 test "expired entries are removed when read and no longer counted" {
@@ -432,16 +430,16 @@ test "expired entries are removed when read and no longer counted" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.put("expired", .{ .string = "value" }, .{
+    _ = try backend_storage.putAt(&tx, "expired", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
 
-    try testing.expect(try backend_storage.get("expired") == null);
-    try testing.expectEqual(0, backend_storage.size());
-    try testing.expectEqual(0, backend_storage.getExpirableCount());
+    try testing.expect(try backend_storage.getAt(&tx, "expired") == null);
+    try testing.expectEqual(0, try backend_storage.size(&tx));
+    try testing.expectEqual(0, try backend_storage.getExpirableCount(&tx));
 }
 
 test "ending a storage session allows another session to begin" {
@@ -451,12 +449,12 @@ test "ending a storage session allows another session to begin" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var first = try backend_storage.begin();
-    _ = try backend_storage.put("key", .{ .string = "value" }, .{ .expires_at = null });
+    var first = try backend_storage.begin("key");
+    _ = try backend_storage.put(&first, .{ .string = "value" }, .{ .expires_at = null });
     first.end();
 
-    var second = try backend_storage.begin();
-    const stored = try backend_storage.get("key") orelse return error.TestUnexpectedResult;
+    var second = try backend_storage.begin("key");
+    const stored = try backend_storage.get(&second) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("value", stored.value.string);
     second.end();
 }
@@ -468,17 +466,17 @@ test "forEach visits every stored entry with its value and expiration" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
     const expires_at = time.nowMs(testing.io) + 60_000;
-    _ = try backend_storage.put("persistent", .{ .string = "one" }, .{ .expires_at = null });
-    _ = try backend_storage.put("expiring", .{ .string = "two" }, .{ .expires_at = expires_at });
+    _ = try backend_storage.putAt(&tx, "persistent", .{ .string = "one" }, .{ .expires_at = null });
+    _ = try backend_storage.putAt(&tx, "expiring", .{ .string = "two" }, .{ .expires_at = expires_at });
 
     var seen = std.StringHashMap(?time.UnixMs).init(testing.allocator);
     defer seen.deinit();
 
-    try backend_storage.forEach(&seen, visitCollectExp);
+    try backend_storage.forEach(&tx, &seen, visitCollectExp);
 
     try testing.expectEqual(2, seen.count());
     try testing.expectEqual(null, seen.get("persistent").?);
@@ -492,18 +490,18 @@ test "forEach skips entries that are past their expiration" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.put("expired", .{ .string = "value" }, .{
+    _ = try backend_storage.putAt(&tx, "expired", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
-    _ = try backend_storage.put("fresh", .{ .string = "value" }, .{ .expires_at = null });
+    _ = try backend_storage.putAt(&tx, "fresh", .{ .string = "value" }, .{ .expires_at = null });
 
     var seen = std.StringHashMap(?time.UnixMs).init(testing.allocator);
     defer seen.deinit();
 
-    try backend_storage.forEach(&seen, visitCollectExp);
+    try backend_storage.forEach(&tx, &seen, visitCollectExp);
 
     try testing.expectEqual(1, seen.count());
     try testing.expect(seen.contains("fresh"));
@@ -522,17 +520,18 @@ test "active expiration releases its storage session on success" {
     var backend_storage = backend.storage();
     defer backend_storage.deinit();
 
-    var put_tx = try backend_storage.begin();
-    _ = try backend_storage.put("expiring", .{ .string = "value" }, .{
+    var put_tx = try backend_storage.begin("expiring");
+    _ = try backend_storage.put(&put_tx, .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
     put_tx.end();
 
-    var expiration_tx = try backend_storage.begin();
-    if (try backend_storage.tryExpireRandom()) |key| testing.allocator.free(key);
+    var expiration_tx = try backend_storage.beginAll();
+    if (try backend_storage.tryExpireRandom(&expiration_tx)) |key| testing.allocator.free(key);
+
     expiration_tx.end();
 
-    var next_tx = try backend_storage.begin();
-    try testing.expect(try backend_storage.get("expiring") == null);
+    var next_tx = try backend_storage.begin("expiring");
+    try testing.expect(try backend_storage.get(&next_tx) == null);
     next_tx.end();
 }

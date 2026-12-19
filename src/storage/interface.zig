@@ -1,8 +1,3 @@
-//! Callers hold the session returned by `begin` while reading, mutating,
-//! sizing, or iterating Storage. Those operations do not lock themselves.
-//! `deinit` is shutdown-only and must run after every Storage user stops.
-//! Snapshot loading is lifecycle-exclusive until Storage reaches workers.
-
 const std = @import("std");
 const entry = @import("../entry.zig");
 const object = @import("../object.zig");
@@ -14,7 +9,6 @@ const Storage = @This();
 ptr: *anyopaque,
 vtable: *const VTable,
 _io: std.Io,
-_lock: *Lock,
 
 pub const PutOptions = struct {
     expires_at: ?time.UnixMs,
@@ -26,95 +20,177 @@ pub const RemovalMode = enum {
     unconditional,
 };
 
-pub const Tx = Lock.Tx;
+pub const Visitor = *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void;
 
 pub const VTable = struct {
-    get: *const fn (*anyopaque, []const u8) anyerror!?entry.Object,
-    put: *const fn (*anyopaque, []const u8, object.Object, PutOptions) anyerror!entry.Object,
+    get: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!?entry.Object,
+    put: *const fn (*anyopaque, *const Lock.Tx, []const u8, object.Object, PutOptions) anyerror!entry.Object,
     // NOTE: remove and removeIfExpired are basically the same.
     // Only difference is intent. The reason we split two functions is
     // because we want to have a bool return for `removeIfExpired` so that the client can utilize that to make subsequent decision
     // and we dont want to pollute `remove`.
     // TODO: Refactor this if we find a better solution
-    remove: *const fn (*anyopaque, []const u8) anyerror!void,
-    removeIfExpired: *const fn (*anyopaque, []const u8) anyerror!bool,
-    getExp: *const fn (*anyopaque, []const u8) anyerror!?entry.ObjectExpiration,
-    setExp: *const fn (*anyopaque, []const u8, ?time.UnixMs) anyerror!entry.ObjectExpiration,
-    getExpirableCount: *const fn (*anyopaque) u32,
-    sampleExpirableKey: *const fn (*anyopaque) anyerror!?[]const u8,
-    // Returns the key that was expired and removed, or `null` if nothing was
-    // removed. The returned slice is a fresh allocation owned by the caller;
-    // the caller must free it (see `tryExpireRandom` below).
-    tryExpireRandom: *const fn (*anyopaque) anyerror!?[]const u8,
-    clearExp: *const fn (*anyopaque, []const u8) anyerror!void,
-    size: *const fn (*anyopaque) u32,
-    begin: *const fn (*anyopaque) anyerror!Tx,
-    forEach: *const fn (
-        *anyopaque,
-        *anyopaque,
-        *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void,
-    ) anyerror!void,
+    remove: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!void,
+    removeIfExpired: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!bool,
+    getExp: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!?entry.ObjectExpiration,
+    setExp: *const fn (*anyopaque, *const Lock.Tx, []const u8, ?time.UnixMs) anyerror!entry.ObjectExpiration,
+    getExpirableCount: *const fn (*anyopaque, *const Lock.Tx) u32,
+    sampleExpirableKey: *const fn (*anyopaque, *const Lock.Tx) anyerror!?[]const u8,
+    tryExpireRandom: *const fn (*anyopaque, *const Lock.Tx) anyerror!?[]const u8,
+    clearExp: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!void,
+    size: *const fn (*anyopaque, *const Lock.Tx) u32,
+    acquire: *const fn (*anyopaque, ?[]const u8) anyerror!Lock.Tx,
+    forEach: *const fn (*anyopaque, *const Lock.Tx, *anyopaque, Visitor) anyerror!void,
     deinit: *const fn (*anyopaque) void,
 };
 
-pub fn begin(self: Storage) anyerror!Tx {
-    return self.vtable.begin(self.ptr);
+// Keep the key alive and unchanged until end(). Copy borrowed values before ending the transaction.
+pub fn begin(self: Storage, key: []const u8) !KeyTx {
+    return .{ ._owner = self, ._key = key, ._lock_tx = try self.vtable.acquire(self.ptr, key) };
 }
 
-pub fn get(self: Storage, key: []const u8) anyerror!?entry.Object {
-    return self.vtable.get(self.ptr, key);
+pub fn beginAll(self: Storage) !AllTx {
+    return .{ ._owner = self, ._lock_tx = try self.vtable.acquire(self.ptr, null) };
 }
 
-pub fn put(self: Storage, key: []const u8, entry_object: object.Object, options: PutOptions) anyerror!entry.Object {
-    return self.vtable.put(self.ptr, key, entry_object, options);
-}
-
-pub fn remove(self: Storage, key: []const u8) anyerror!void {
-    return self.vtable.remove(self.ptr, key);
-}
-
-pub fn removeIfExpired(self: Storage, key: []const u8) anyerror!bool {
-    return self.vtable.removeIfExpired(self.ptr, key);
-}
-
-pub fn getExp(self: Storage, key: []const u8) anyerror!?entry.ObjectExpiration {
-    return self.vtable.getExp(self.ptr, key);
-}
-
-pub fn setExp(self: Storage, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
-    return self.vtable.setExp(self.ptr, key, expires_at);
-}
-
-pub fn getExpirableCount(self: Storage) u32 {
-    return self.vtable.getExpirableCount(self.ptr);
-}
-
-/// Selects an expirable key without removing it.
-/// The caller owns the returned key and must free it with the storage allocator.
-pub fn sampleExpirableKey(self: Storage) anyerror!?[]const u8 {
-    return self.vtable.sampleExpirableKey(self.ptr);
-}
-
-/// Expires and removes one random expirable key, if any exist.
-/// Returns the removed key, or `null` if nothing was removed.
-/// The caller must free the returned key with the same allocator the
-/// storage implementation was created with.
-pub fn tryExpireRandom(self: Storage) anyerror!?[]const u8 {
-    return self.vtable.tryExpireRandom(self.ptr);
-}
-
-pub fn clearExp(self: Storage, key: []const u8) anyerror!void {
-    return self.vtable.clearExp(self.ptr, key);
-}
-
-pub fn forEach(self: Storage, ctx: *anyopaque, visit: *const fn (ctx: *anyopaque, key: []const u8, value: object.Object, exp: ?time.UnixMs) anyerror!void) anyerror!void {
-    return self.vtable.forEach(self.ptr, ctx, visit);
-}
-
-pub fn size(self: Storage) u32 {
-    return self.vtable.size(self.ptr);
-}
-
+// Shutdown only, after every storage user has stopped.
 pub fn deinit(self: Storage) void {
     self.vtable.deinit(self.ptr);
+}
+
+pub const KeyTx = struct {
+    _owner: Storage,
+    _key: []const u8,
+    _lock_tx: Lock.Tx,
+
+    pub fn end(self: *KeyTx) void {
+        self._lock_tx.end();
+    }
+};
+
+pub const AllTx = struct {
+    _owner: Storage,
+    _lock_tx: Lock.Tx,
+
+    pub fn owner(self: *const AllTx) Storage {
+        return self._owner;
+    }
+
+    pub fn end(self: *AllTx) void {
+        self._lock_tx.end();
+    }
+};
+
+fn checkOwner(self: Storage, owner: Storage) error{TransactionMismatch}!void {
+    if (self.ptr != owner.ptr or self.vtable != owner.vtable) return error.TransactionMismatch;
+}
+
+pub fn get(self: Storage, tx: *const KeyTx) anyerror!?entry.Object {
+    try self.checkOwner(tx._owner);
+    return self.vtable.get(self.ptr, &tx._lock_tx, tx._key);
+}
+
+pub fn put(self: Storage, tx: *const KeyTx, value: object.Object, options: PutOptions) anyerror!entry.Object {
+    try self.checkOwner(tx._owner);
+    return self.vtable.put(self.ptr, &tx._lock_tx, tx._key, value, options);
+}
+
+pub fn remove(self: Storage, tx: *const KeyTx) anyerror!void {
+    try self.checkOwner(tx._owner);
+    return self.vtable.remove(self.ptr, &tx._lock_tx, tx._key);
+}
+
+pub fn removeIfExpired(self: Storage, tx: *const KeyTx) anyerror!bool {
+    try self.checkOwner(tx._owner);
+    return self.vtable.removeIfExpired(self.ptr, &tx._lock_tx, tx._key);
+}
+
+pub fn getExp(self: Storage, tx: *const KeyTx) anyerror!?entry.ObjectExpiration {
+    try self.checkOwner(tx._owner);
+    return self.vtable.getExp(self.ptr, &tx._lock_tx, tx._key);
+}
+
+pub fn setExp(self: Storage, tx: *const KeyTx, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+    try self.checkOwner(tx._owner);
+    return self.vtable.setExp(self.ptr, &tx._lock_tx, tx._key, expires_at);
+}
+
+pub fn clearExp(self: Storage, tx: *const KeyTx) anyerror!void {
+    try self.checkOwner(tx._owner);
+    return self.vtable.clearExp(self.ptr, &tx._lock_tx, tx._key);
+}
+
+pub fn getExpirableCount(self: Storage, tx: *const AllTx) error{TransactionMismatch}!u32 {
+    try self.checkOwner(tx._owner);
+    return self.vtable.getExpirableCount(self.ptr, &tx._lock_tx);
+}
+
+// Free the returned key with the storage allocator.
+pub fn sampleExpirableKey(self: Storage, tx: *const AllTx) anyerror!?[]const u8 {
+    try self.checkOwner(tx._owner);
+    return self.vtable.sampleExpirableKey(self.ptr, &tx._lock_tx);
+}
+
+// Free the returned key with the storage allocator.
+pub fn tryExpireRandom(self: Storage, tx: *const AllTx) anyerror!?[]const u8 {
+    try self.checkOwner(tx._owner);
+    return self.vtable.tryExpireRandom(self.ptr, &tx._lock_tx);
+}
+
+pub fn size(self: Storage, tx: *const AllTx) error{TransactionMismatch}!u32 {
+    try self.checkOwner(tx._owner);
+    return self.vtable.size(self.ptr, &tx._lock_tx);
+}
+
+pub fn forEach(self: Storage, tx: *const AllTx, ctx: *anyopaque, visit: Visitor) anyerror!void {
+    try self.checkOwner(tx._owner);
+    return self.vtable.forEach(self.ptr, &tx._lock_tx, ctx, visit);
+}
+
+pub fn getAt(self: Storage, tx: *const AllTx, key: []const u8) anyerror!?entry.Object {
+    try self.checkOwner(tx._owner);
+    return self.vtable.get(self.ptr, &tx._lock_tx, key);
+}
+
+pub fn putAt(self: Storage, tx: *const AllTx, key: []const u8, value: object.Object, options: PutOptions) anyerror!entry.Object {
+    try self.checkOwner(tx._owner);
+    return self.vtable.put(self.ptr, &tx._lock_tx, key, value, options);
+}
+
+pub fn removeAt(self: Storage, tx: *const AllTx, key: []const u8) anyerror!void {
+    try self.checkOwner(tx._owner);
+    return self.vtable.remove(self.ptr, &tx._lock_tx, key);
+}
+
+pub fn getExpAt(self: Storage, tx: *const AllTx, key: []const u8) anyerror!?entry.ObjectExpiration {
+    try self.checkOwner(tx._owner);
+    return self.vtable.getExp(self.ptr, &tx._lock_tx, key);
+}
+
+// Callers supply databases in ascending index order.
+pub fn beginAllDatabases(allocator: std.mem.Allocator, storages: []const Storage) ![]AllTx {
+    const sessions = try allocator.alloc(AllTx, storages.len);
+    errdefer allocator.free(sessions);
+
+    for (storages, 0..) |storage, i| {
+        sessions[i] = storage.beginAll() catch |err| {
+            endSessions(sessions[0..i]);
+            return err;
+        };
+    }
+
+    return sessions;
+}
+
+pub fn endAllDatabases(allocator: std.mem.Allocator, sessions: []AllTx) void {
+    endSessions(sessions);
+    allocator.free(sessions);
+}
+
+fn endSessions(sessions: []AllTx) void {
+    var count = sessions.len;
+    while (count > 0) {
+        count -= 1;
+        sessions[count].end();
+    }
 }

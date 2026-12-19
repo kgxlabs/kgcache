@@ -300,10 +300,10 @@ fn writeKgcSnapshotWithFooBar(io: std.Io, allocator: std.mem.Allocator, path: []
 
     var persistence_state = PersistenceState.init(io, .{ .mutual_exclusive = false });
     var kgc_backend = try persistence.KgcPersistence.init(io, allocator, &persistence_state, path);
-    var tx = try backend_storage.begin();
+    var tx = try backend_storage.beginAll();
     defer tx.end();
-    _ = try backend_storage.put("foo", .{ .string = "bar" }, .{ .expires_at = null });
-    try kgc_backend.snapshot().save(&.{backend_storage});
+    _ = try backend_storage.putAt(&tx, "foo", .{ .string = "bar" }, .{ .expires_at = null });
+    try kgc_backend.snapshot().save(&.{tx});
 }
 
 test "create with appendonly off builds no aof backend and creates no append directory" {
@@ -652,9 +652,9 @@ test "writes survive a simulated restart" {
     defer expiring.deinit();
     try testing.expectEqualStrings("two", expiring.value.string);
 
-    var tx = try second._data_storages[1].begin();
+    var tx = try second._data_storages[1].begin("expiring");
     defer tx.end();
-    const expiration = try second._data_storages[1].getExp("expiring") orelse return error.TestUnexpectedResult;
+    const expiration = try second._data_storages[1].getExp(&tx) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(expires_at, expiration.expires_at);
 }
 

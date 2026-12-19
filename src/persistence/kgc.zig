@@ -53,7 +53,7 @@ pub fn snapshot(self: *KgcBackend) Snapshot {
 }
 
 // only hold short lock session so we dont hold the lock while I/O
-pub fn save(ptr: *anyopaque, storages: []const Storage) anyerror!void {
+pub fn save(ptr: *anyopaque, sessions: []const Storage.AllTx) anyerror!void {
     const self: *KgcBackend = @ptrCast(@alignCast(ptr));
 
     {
@@ -68,7 +68,7 @@ pub fn save(ptr: *anyopaque, storages: []const Storage) anyerror!void {
         self._persistence_state.finishKgc();
     }
 
-    try self.dump(storages, null);
+    try self.dump(sessions, null);
     var state_tx = try self._persistence_state.begin();
     defer state_tx.end();
 
@@ -81,37 +81,28 @@ pub fn save(ptr: *anyopaque, storages: []const Storage) anyerror!void {
 // only hold short lock session so we dont hold the lock while fork
 // Finishing this does not mean, saving succeeded.
 // It just means forking completed
-pub fn bgsave(ptr: *anyopaque, storages: []const Storage, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
+pub fn bgsave(ptr: *anyopaque, sessions: []const Storage.AllTx, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
     const self: *KgcBackend = @ptrCast(@alignCast(ptr));
-    const started = try self.startBackgroundSave(storages, origin, false, null);
+    const started = try self.startBackgroundSave(sessions, origin, false, null);
     return if (started) .started else .scheduled;
 }
 
-pub fn dispatchPendingSave(ptr: *anyopaque, storages: []const Storage) anyerror!bool {
+pub fn dispatchPendingSave(ptr: *anyopaque, sessions: []const Storage.AllTx) anyerror!bool {
     const self: *KgcBackend = @ptrCast(@alignCast(ptr));
 
-    return self.startBackgroundSave(storages, .manual, true, null);
+    return self.startBackgroundSave(sessions, .manual, true, null);
 }
 
 pub fn saveOnShutdown(self: *KgcBackend, storages: []const Storage, deadline_ms: i64) !void {
     if (std.Io.Clock.awake.now(self._io).toMilliseconds() >= deadline_ms) return error.PersistenceShutdownTimeout;
-    const sessions = try self._allocator.alloc(Storage.Tx, storages.len);
-    defer self._allocator.free(sessions);
 
-    var acquired: usize = 0;
-    defer while (acquired > 0) {
-        acquired -= 1;
-        sessions[acquired].end();
-    };
+    const sessions = try Storage.beginAllDatabases(self._allocator, storages);
+    defer Storage.endAllDatabases(self._allocator, sessions);
 
-    for (storages) |storage| {
-        sessions[acquired] = try storage.begin();
-        acquired += 1;
-    }
-    _ = try self.startBackgroundSave(storages, .shutdown, false, deadline_ms);
+    _ = try self.startBackgroundSave(sessions, .shutdown, false, deadline_ms);
 }
 
-fn startBackgroundSave(self: *KgcBackend, storages: []const Storage, origin: Store.TriggerOrigin, pending: bool, deadline_ms: ?i64) anyerror!bool {
+fn startBackgroundSave(self: *KgcBackend, sessions: []const Storage.AllTx, origin: Store.TriggerOrigin, pending: bool, deadline_ms: ?i64) anyerror!bool {
     {
         var state_tx = try self._persistence_state.begin();
         defer state_tx.end();
@@ -167,7 +158,7 @@ fn startBackgroundSave(self: *KgcBackend, storages: []const Storage, origin: Sto
         // TODO: send child source errors to the parent (#118).
         // TODO: replace the child encoder and I/O with a fork-safe writer (#118).
         // Logging here could wait forever on a mutex copied during fork.
-        self.dump(storages, output) catch std.c._exit(1);
+        self.dump(sessions, output) catch std.c._exit(1);
         // never reutrn . do not fall back into caller's connection loop since this is a child process now
         // using _exit to sidestep clearing the buffered data (at the time of fork) completely
         std.c._exit(0);
@@ -224,20 +215,24 @@ fn forkProcess() anyerror!std.posix.pid_t {
     };
 }
 
-fn dump(self: *KgcBackend, storages: []const Storage, output: ?std.Io.File) anyerror!void {
+fn dump(self: *KgcBackend, sessions: []const Storage.AllTx, output: ?std.Io.File) anyerror!void {
     try self.beginDump();
     defer {
         if (self._encoder) |*encoder| encoder.deinit();
+
         self._encoder = null;
     }
-    for (storages, 0..) |storage, db_index| {
+
+    for (sessions, 0..) |*tx, db_index| {
+        const storage = tx.owner();
         // a database with nothing in it gets no `SELECTDB`
         // section at all, rather than an empty one.
-        if (storage.size() == 0) continue;
+        if (try storage.size(tx) == 0) continue;
 
         try self.selectDb(@intCast(db_index));
-        try storage.forEach(self, visitEntry);
+        try storage.forEach(tx, self, visitEntry);
     }
+
     try self.endDump(output);
 }
 
@@ -332,10 +327,10 @@ fn applyRecord(ctx: *anyopaque, record: KgcDecoder.Record) anyerror!void {
     if (record.db_index >= self.storages.len) return error.InvalidDbIndex;
 
     const target = self.storages[record.db_index];
-    var tx = try target.begin();
+    var tx = try target.begin(record.key);
     defer tx.end();
 
-    _ = try target.put(record.key, record.value, .{ .expires_at = record.exp });
+    _ = try target.put(&tx, record.value, .{ .expires_at = record.exp });
 }
 
 fn readFromDisk(self: *KgcBackend) ![]u8 {

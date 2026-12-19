@@ -27,10 +27,10 @@ pub fn runRound(
         const db_storage = data_storages[(start + offset) % data_storages.len];
 
         {
-            var tx = try db_storage.begin();
+            var tx = try db_storage.beginAll();
             defer tx.end();
 
-            if (db_storage.getExpirableCount() == 0) {
+            if (try db_storage.getExpirableCount(&tx) == 0) {
                 continue :round;
             }
         }
@@ -66,10 +66,10 @@ pub fn runRound(
 
 // NOTE: We are releasing lock on when err and when the transaction succeeded so that we dont starve the main threads
 fn expireRandom(allocator: std.mem.Allocator, data_storage: storage.Interface) !bool {
-    var tx = try data_storage.begin();
+    var tx = try data_storage.beginAll();
     errdefer tx.end();
 
-    const removed_key = try data_storage.tryExpireRandom();
+    const removed_key = try data_storage.tryExpireRandom(&tx);
     tx.end();
 
     if (removed_key) |key| {
@@ -91,16 +91,16 @@ test "runRound visits every db in a round, not just the first" {
     const data_storages = [_]storage.Interface{ backend_zero.storage(), backend_one.storage() };
 
     {
-        var tx = try data_storages[0].begin();
+        var tx = try data_storages[0].begin("expiring-zero");
         defer tx.end();
-        _ = try data_storages[0].put("expiring-zero", .{ .string = "value" }, .{
+        _ = try data_storages[0].put(&tx, .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
     {
-        var tx = try data_storages[1].begin();
+        var tx = try data_storages[1].begin("expiring-one");
         defer tx.end();
-        _ = try data_storages[1].put("expiring-one", .{ .string = "value" }, .{
+        _ = try data_storages[1].put(&tx, .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
@@ -108,14 +108,14 @@ test "runRound visits every db in a round, not just the first" {
     const next_start = try runRound(testing.io, testing.allocator, &data_storages, 0, Config.default());
 
     {
-        var tx = try data_storages[0].begin();
+        var tx = try data_storages[0].beginAll();
         defer tx.end();
-        try testing.expectEqual(0, data_storages[0].getExpirableCount());
+        try testing.expectEqual(0, try data_storages[0].getExpirableCount(&tx));
     }
     {
-        var tx = try data_storages[1].begin();
+        var tx = try data_storages[1].beginAll();
         defer tx.end();
-        try testing.expectEqual(0, data_storages[1].getExpirableCount());
+        try testing.expectEqual(0, try data_storages[1].getExpirableCount(&tx));
     }
     try testing.expectEqual(1, next_start);
 }
@@ -128,10 +128,10 @@ test "runRound expires multiple keys with the largest configured batch" {
     const data_storages = [_]storage.Interface{backend.storage()};
 
     {
-        var tx = try data_storages[0].begin();
+        var tx = try data_storages[0].beginAll();
         defer tx.end();
         for ([_][]const u8{ "first", "second" }) |key| {
-            _ = try data_storages[0].put(key, .{ .string = "value" }, .{
+            _ = try data_storages[0].putAt(&tx, key, .{ .string = "value" }, .{
                 .expires_at = time.nowMs(testing.io) - 1,
             });
         }
@@ -140,7 +140,7 @@ test "runRound expires multiple keys with the largest configured batch" {
     const config: Config = .{ .active_expire_batch_size = 127 };
     _ = try runRound(testing.io, testing.allocator, &data_storages, 0, config);
 
-    var tx = try data_storages[0].begin();
+    var tx = try data_storages[0].beginAll();
     defer tx.end();
-    try testing.expectEqual(0, data_storages[0].getExpirableCount());
+    try testing.expectEqual(0, try data_storages[0].getExpirableCount(&tx));
 }

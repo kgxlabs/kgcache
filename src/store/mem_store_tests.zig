@@ -1,4 +1,5 @@
 const std = @import("std");
+const Lock = @import("../lock.zig");
 const Store = @import("interface.zig");
 const Storage = @import("../storage/interface.zig");
 const DefaultStorage = @import("../storage/default_storage.zig");
@@ -16,7 +17,7 @@ const BeginProbeStorage = struct {
     attempting: std.atomic.Value(bool) = .init(false),
 
     const probe_vtable: Storage.VTable = .{
-        .begin = BeginProbeStorage.begin,
+        .acquire = BeginProbeStorage.acquire,
         .get = BeginProbeStorage.get,
         .put = BeginProbeStorage.put,
         .remove = BeginProbeStorage.remove,
@@ -37,7 +38,6 @@ const BeginProbeStorage = struct {
             .ptr = self,
             .vtable = &probe_vtable,
             ._io = self.inner._io,
-            ._lock = self.inner._lock,
         };
     }
 
@@ -45,74 +45,75 @@ const BeginProbeStorage = struct {
         self.attempting.store(false, .release);
     }
 
-    fn begin(ptr: *anyopaque) anyerror!Storage.Tx {
+    fn acquire(ptr: *anyopaque, key: ?[]const u8) anyerror!Lock.Tx {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         self.attempting.store(true, .release);
-        return self.inner.begin();
+        return self.inner.vtable.acquire(self.inner.ptr, key);
     }
 
-    fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
+    fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.Object {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.get(key);
+        return self.inner.vtable.get(self.inner.ptr, tx, key);
     }
 
-    fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+    fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.put(key, value, options);
+        return self.inner.vtable.put(self.inner.ptr, tx, key, value, options);
     }
 
-    fn remove(ptr: *anyopaque, key: []const u8) anyerror!void {
+    fn remove(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.remove(key);
+        return self.inner.vtable.remove(self.inner.ptr, tx, key);
     }
 
-    fn removeIfExpired(ptr: *anyopaque, key: []const u8) anyerror!bool {
+    fn removeIfExpired(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!bool {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.removeIfExpired(key);
+        return self.inner.vtable.removeIfExpired(self.inner.ptr, tx, key);
     }
 
-    fn getExp(ptr: *anyopaque, key: []const u8) anyerror!?entry.ObjectExpiration {
+    fn getExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.ObjectExpiration {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.getExp(key);
+        return self.inner.vtable.getExp(self.inner.ptr, tx, key);
     }
 
-    fn setExp(ptr: *anyopaque, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+    fn setExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.setExp(key, expires_at);
+        return self.inner.vtable.setExp(self.inner.ptr, tx, key, expires_at);
     }
 
-    fn getExpirableCount(ptr: *anyopaque) u32 {
+    fn getExpirableCount(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.getExpirableCount();
+        return self.inner.vtable.getExpirableCount(self.inner.ptr, tx);
     }
 
-    fn sampleExpirableKey(ptr: *anyopaque) anyerror!?[]const u8 {
+    fn sampleExpirableKey(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.sampleExpirableKey();
+        return self.inner.vtable.sampleExpirableKey(self.inner.ptr, tx);
     }
 
-    fn tryExpireRandom(ptr: *anyopaque) anyerror!?[]const u8 {
+    fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.tryExpireRandom();
+        return self.inner.vtable.tryExpireRandom(self.inner.ptr, tx);
     }
 
-    fn clearExp(ptr: *anyopaque, key: []const u8) anyerror!void {
+    fn clearExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.clearExp(key);
+        return self.inner.vtable.clearExp(self.inner.ptr, tx, key);
     }
 
-    fn size(ptr: *anyopaque) u32 {
+    fn size(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.size();
+        return self.inner.vtable.size(self.inner.ptr, tx);
     }
 
     fn forEach(
         ptr: *anyopaque,
+        tx: *const Lock.Tx,
         ctx: *anyopaque,
-        visit: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void,
+        visit: Storage.Visitor,
     ) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.forEach(ctx, visit);
+        return self.inner.vtable.forEach(self.inner.ptr, tx, ctx, visit);
     }
 
     fn deinit(ptr: *anyopaque) void {
@@ -403,17 +404,17 @@ test "save then load round-trips across databases" {
     try kgc_backend.snapshot().load(&.{ fresh_zero_storage, fresh_one_storage });
 
     {
-        var tx = try fresh_zero_storage.begin();
+        var tx = try fresh_zero_storage.begin("foo");
         defer tx.end();
-        const loaded_foo = try fresh_zero_storage.get("foo") orelse return error.TestUnexpectedResult;
+        const loaded_foo = try fresh_zero_storage.get(&tx) orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded_foo.value, "bar");
     }
     {
-        var tx = try fresh_one_storage.begin();
+        var tx = try fresh_one_storage.beginAll();
         defer tx.end();
-        const loaded_baz = try fresh_one_storage.get("baz") orelse return error.TestUnexpectedResult;
+        const loaded_baz = try fresh_one_storage.getAt(&tx, "baz") orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded_baz.value, "qux");
-        try testing.expectEqual(1, fresh_one_storage.getExpirableCount());
+        try testing.expectEqual(1, try fresh_one_storage.getExpirableCount(&tx));
     }
 }
 
@@ -638,9 +639,9 @@ test "concurrent KGC snapshot contains one complete submitted value" {
     defer fresh_storage.deinit();
     try kgc_backend.snapshot().load(&.{fresh_storage});
 
-    var tx = try fresh_storage.begin();
+    var tx = try fresh_storage.begin("key");
     defer tx.end();
-    const loaded = try fresh_storage.get("key") orelse return error.TestUnexpectedResult;
+    const loaded = try fresh_storage.get(&tx) orelse return error.TestUnexpectedResult;
     switch (loaded.value) {
         .string => |value| try testing.expect(std.mem.eql(u8, value, first) or std.mem.eql(u8, value, second)),
     }
@@ -690,7 +691,7 @@ test "AOF rewrite waits for active Storage work and preserves all databases" {
     try setStoreValue(&data_store, "zero", "first", 0);
     try setStoreValue(&data_store, "one", "second", 1);
 
-    var held = try storage_one.begin();
+    var held = try storage_one.begin("one");
     probe_one.reset();
     var context: Context = .{ .data_store = &data_store };
     const thread = try std.Thread.spawn(.{}, Context.run, .{&context});
@@ -769,7 +770,7 @@ test "KGC bgsave waits for active Storage work and preserves all databases" {
     try setStoreValue(&data_store, "zero", "first", 0);
     try setStoreValue(&data_store, "one", "second", 1);
 
-    var held = try storage_one.begin();
+    var held = try storage_one.begin("one");
     probe_one.reset();
     var context: Context = .{ .data_store = &data_store };
     const thread = try std.Thread.spawn(.{}, Context.run, .{&context});
@@ -808,15 +809,15 @@ test "KGC bgsave waits for active Storage work and preserves all databases" {
     try kgc_backend.snapshot().load(&.{ fresh_zero_storage, fresh_one_storage });
 
     {
-        var tx = try fresh_zero_storage.begin();
+        var tx = try fresh_zero_storage.begin("zero");
         defer tx.end();
-        const loaded = try fresh_zero_storage.get("zero") orelse return error.TestUnexpectedResult;
+        const loaded = try fresh_zero_storage.get(&tx) orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded.value, "first");
     }
     {
-        var tx = try fresh_one_storage.begin();
+        var tx = try fresh_one_storage.begin("one");
         defer tx.end();
-        const loaded = try fresh_one_storage.get("one") orelse return error.TestUnexpectedResult;
+        const loaded = try fresh_one_storage.get(&tx) orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded.value, "second");
     }
 }
