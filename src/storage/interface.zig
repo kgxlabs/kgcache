@@ -169,28 +169,28 @@ pub fn getExpAt(self: Storage, tx: *const AllTx, key: []const u8) anyerror!?entr
 
 // Callers supply databases in ascending index order.
 pub fn beginAllDatabases(allocator: std.mem.Allocator, storages: []const Storage) ![]AllTx {
-    const sessions = try allocator.alloc(AllTx, storages.len);
-    errdefer allocator.free(sessions);
+    const storage_txs = try allocator.alloc(AllTx, storages.len);
+    errdefer allocator.free(storage_txs);
 
     for (storages, 0..) |storage, i| {
-        sessions[i] = storage.beginAll() catch |err| {
-            endSessions(sessions[0..i]);
+        storage_txs[i] = storage.beginAll() catch |err| {
+            endStorageTransactions(storage_txs[0..i]);
             return err;
         };
     }
 
-    return sessions;
+    return storage_txs;
 }
 
-pub fn endAllDatabases(allocator: std.mem.Allocator, sessions: []AllTx) void {
-    endSessions(sessions);
-    allocator.free(sessions);
+pub fn endAllDatabases(allocator: std.mem.Allocator, storage_txs: []AllTx) void {
+    endStorageTransactions(storage_txs);
+    allocator.free(storage_txs);
 }
 
-fn endSessions(sessions: []AllTx) void {
-    var count = sessions.len;
+fn endStorageTransactions(storage_txs: []AllTx) void {
+    var count = storage_txs.len;
     while (count > 0) {
         count -= 1;
-        sessions[count].end();
+        storage_txs[count].end();
     }
 }

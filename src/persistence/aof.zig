@@ -206,19 +206,19 @@ pub fn prepareRecord(ptr: *anyopaque, event: Journal.WriteEvent) anyerror!Journa
     return Journal.Record.init(prepared, event, publishPreparedRecord, abortPreparedRecord);
 }
 
-pub fn bgRewrite(ptr: *anyopaque, sessions: []const Storage.AllTx, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
+pub fn bgRewrite(ptr: *anyopaque, storage_txs: []const Storage.AllTx, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
     const self: *AofBackend = @ptrCast(@alignCast(ptr));
-    const started = try self.startBackgroundRewrite(sessions, origin, false);
+    const started = try self.startBackgroundRewrite(storage_txs, origin, false);
 
     return if (started) .started else .scheduled;
 }
 
-pub fn dispatchPendingRewrite(ptr: *anyopaque, sessions: []const Storage.AllTx) anyerror!bool {
+pub fn dispatchPendingRewrite(ptr: *anyopaque, storage_txs: []const Storage.AllTx) anyerror!bool {
     const self: *AofBackend = @ptrCast(@alignCast(ptr));
-    return self.startBackgroundRewrite(sessions, .manual, true);
+    return self.startBackgroundRewrite(storage_txs, .manual, true);
 }
 
-fn startBackgroundRewrite(self: *AofBackend, sessions: []const Storage.AllTx, origin: Store.TriggerOrigin, pending: bool) anyerror!bool {
+fn startBackgroundRewrite(self: *AofBackend, storage_txs: []const Storage.AllTx, origin: Store.TriggerOrigin, pending: bool) anyerror!bool {
     {
         var state_tx = try self._persistence_state.begin();
         defer state_tx.end();
@@ -333,7 +333,7 @@ fn startBackgroundRewrite(self: *AofBackend, sessions: []const Storage.AllTx, or
 
         // The parent reports a generic failure until issue #118 adds source errors.
         // Logging here could wait forever on a mutex copied during fork.
-        self.writeBase(sessions, base_seq) catch std.c._exit(1);
+        self.writeBase(storage_txs, base_seq) catch std.c._exit(1);
 
         // never reutrn . do not fall back into caller's connection loop since this is a child process now
         // using _exit to sidestep clearing the buffered data (at the time of fork) completely
@@ -427,10 +427,10 @@ const BaseEntryVisitor = struct {
 
 // TODO: we are doing command based `base rewrite`for simplicity sake.
 // For faster load time, Refactor to .kgc dump rewrite.
-fn writeBase(self: *AofBackend, sessions: []const Storage.AllTx, base_seq: u32) !void {
+fn writeBase(self: *AofBackend, storage_txs: []const Storage.AllTx, base_seq: u32) !void {
     try self.beginBase(base_seq);
 
-    for (sessions, 0..) |*tx, db_index| {
+    for (storage_txs, 0..) |*tx, db_index| {
         const storage = tx.owner();
         if (try storage.size(tx) == 0) continue;
 

@@ -148,52 +148,52 @@ pub fn numDatabases(ptr: *anyopaque) u32 {
 pub fn save(ptr: *anyopaque) anyerror!void {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
 
-    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
-    defer Storage.endAllDatabases(self._allocator, sessions);
+    const storage_txs = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, storage_txs);
 
-    try self._kgc.save(sessions);
+    try self._kgc.save(storage_txs);
 }
 
 pub fn bgsave(ptr: *anyopaque, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
 
-    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
-    defer Storage.endAllDatabases(self._allocator, sessions);
+    const storage_txs = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, storage_txs);
 
-    return self._kgc.bgsave(sessions, origin);
+    return self._kgc.bgsave(storage_txs, origin);
 }
 
 pub fn bgrewriteaof(ptr: *anyopaque, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
     const aof = self._aof orelse return error.AofDisabled;
 
-    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
-    defer Storage.endAllDatabases(self._allocator, sessions);
+    const storage_txs = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, storage_txs);
 
     var aof_tx = try aof.begin();
     defer aof_tx.end();
 
-    return aof.bgRewrite(sessions, origin);
+    return aof.bgRewrite(storage_txs, origin);
 }
 
 pub fn dispatchPendingBgsave(ptr: *anyopaque) anyerror!bool {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
-    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
-    defer Storage.endAllDatabases(self._allocator, sessions);
+    const storage_txs = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, storage_txs);
 
-    return self._kgc.dispatchPendingSave(sessions);
+    return self._kgc.dispatchPendingSave(storage_txs);
 }
 
 pub fn dispatchPendingAofRewrite(ptr: *anyopaque) anyerror!bool {
     const self: *MemoryStore = @ptrCast(@alignCast(ptr));
     const aof = self._aof orelse return false;
-    const sessions = try Storage.beginAllDatabases(self._allocator, self._storages);
-    defer Storage.endAllDatabases(self._allocator, sessions);
+    const storage_txs = try Storage.beginAllDatabases(self._allocator, self._storages);
+    defer Storage.endAllDatabases(self._allocator, storage_txs);
 
     var aof_tx = try aof.begin();
     defer aof_tx.end();
 
-    return aof.dispatchPendingRewrite(sessions);
+    return aof.dispatchPendingRewrite(storage_txs);
 }
 
 fn shouldSkipIfExist(maybe_condition: ?Request.SetCondition) bool {
