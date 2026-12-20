@@ -53,7 +53,7 @@ pub fn snapshot(self: *KgcBackend) Snapshot {
 }
 
 // only hold short lock session so we dont hold the lock while I/O
-pub fn save(ptr: *anyopaque, sessions: []const Storage.AllTx) anyerror!void {
+pub fn save(ptr: *anyopaque, storage_txs: []const Storage.AllTx) anyerror!void {
     const self: *KgcBackend = @ptrCast(@alignCast(ptr));
 
     {
@@ -68,7 +68,7 @@ pub fn save(ptr: *anyopaque, sessions: []const Storage.AllTx) anyerror!void {
         self._persistence_state.finishKgc();
     }
 
-    try self.dump(sessions, null);
+    try self.dump(storage_txs, null);
     var state_tx = try self._persistence_state.begin();
     defer state_tx.end();
 
@@ -81,28 +81,28 @@ pub fn save(ptr: *anyopaque, sessions: []const Storage.AllTx) anyerror!void {
 // only hold short lock session so we dont hold the lock while fork
 // Finishing this does not mean, saving succeeded.
 // It just means forking completed
-pub fn bgsave(ptr: *anyopaque, sessions: []const Storage.AllTx, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
+pub fn bgsave(ptr: *anyopaque, storage_txs: []const Storage.AllTx, origin: Store.TriggerOrigin) anyerror!PersistenceState.BackgroundStartOutcome {
     const self: *KgcBackend = @ptrCast(@alignCast(ptr));
-    const started = try self.startBackgroundSave(sessions, origin, false, null);
+    const started = try self.startBackgroundSave(storage_txs, origin, false, null);
     return if (started) .started else .scheduled;
 }
 
-pub fn dispatchPendingSave(ptr: *anyopaque, sessions: []const Storage.AllTx) anyerror!bool {
+pub fn dispatchPendingSave(ptr: *anyopaque, storage_txs: []const Storage.AllTx) anyerror!bool {
     const self: *KgcBackend = @ptrCast(@alignCast(ptr));
 
-    return self.startBackgroundSave(sessions, .manual, true, null);
+    return self.startBackgroundSave(storage_txs, .manual, true, null);
 }
 
 pub fn saveOnShutdown(self: *KgcBackend, storages: []const Storage, deadline_ms: i64) !void {
     if (std.Io.Clock.awake.now(self._io).toMilliseconds() >= deadline_ms) return error.PersistenceShutdownTimeout;
 
-    const sessions = try Storage.beginAllDatabases(self._allocator, storages);
-    defer Storage.endAllDatabases(self._allocator, sessions);
+    const storage_txs = try Storage.beginAllDatabases(self._allocator, storages);
+    defer Storage.endAllDatabases(self._allocator, storage_txs);
 
-    _ = try self.startBackgroundSave(sessions, .shutdown, false, deadline_ms);
+    _ = try self.startBackgroundSave(storage_txs, .shutdown, false, deadline_ms);
 }
 
-fn startBackgroundSave(self: *KgcBackend, sessions: []const Storage.AllTx, origin: Store.TriggerOrigin, pending: bool, deadline_ms: ?i64) anyerror!bool {
+fn startBackgroundSave(self: *KgcBackend, storage_txs: []const Storage.AllTx, origin: Store.TriggerOrigin, pending: bool, deadline_ms: ?i64) anyerror!bool {
     {
         var state_tx = try self._persistence_state.begin();
         defer state_tx.end();
@@ -158,7 +158,7 @@ fn startBackgroundSave(self: *KgcBackend, sessions: []const Storage.AllTx, origi
         // TODO: send child source errors to the parent (#118).
         // TODO: replace the child encoder and I/O with a fork-safe writer (#118).
         // Logging here could wait forever on a mutex copied during fork.
-        self.dump(sessions, output) catch std.c._exit(1);
+        self.dump(storage_txs, output) catch std.c._exit(1);
         // never reutrn . do not fall back into caller's connection loop since this is a child process now
         // using _exit to sidestep clearing the buffered data (at the time of fork) completely
         std.c._exit(0);
@@ -215,7 +215,7 @@ fn forkProcess() anyerror!std.posix.pid_t {
     };
 }
 
-fn dump(self: *KgcBackend, sessions: []const Storage.AllTx, output: ?std.Io.File) anyerror!void {
+fn dump(self: *KgcBackend, storage_txs: []const Storage.AllTx, output: ?std.Io.File) anyerror!void {
     try self.beginDump();
     defer {
         if (self._encoder) |*encoder| encoder.deinit();
@@ -223,7 +223,7 @@ fn dump(self: *KgcBackend, sessions: []const Storage.AllTx, output: ?std.Io.File
         self._encoder = null;
     }
 
-    for (sessions, 0..) |*tx, db_index| {
+    for (storage_txs, 0..) |*tx, db_index| {
         const storage = tx.owner();
         // a database with nothing in it gets no `SELECTDB`
         // section at all, rather than an empty one.
