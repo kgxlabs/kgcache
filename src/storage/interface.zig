@@ -2,19 +2,54 @@ const std = @import("std");
 const entry = @import("../entry.zig");
 const object = @import("../object.zig");
 const time = @import("../time.zig");
-const Lock = @import("../lock.zig");
 
 const Storage = @This();
 
 ptr: *anyopaque,
 vtable: *const VTable,
 _io: std.Io,
+shard_count: usize = 1,
+
+pub const CountError = error{ TransactionMismatch, Overflow };
+
+pub const Scope = union(enum) {
+    key: []const u8,
+    shard: usize,
+    all,
+};
+
+// The mutex slice stays at a fixed address for the storage lifetime.
+pub const ShardLockGuard = struct {
+    io: std.Io,
+    first: usize,
+    mutexes: []std.Io.Mutex,
+
+    pub fn acquire(io: std.Io, mutexes: []std.Io.Mutex, first: usize, count: usize) std.Io.Cancelable!ShardLockGuard {
+        const requested = mutexes[first..][0..count];
+        var held: ShardLockGuard = .{ .io = io, .first = first, .mutexes = requested[0..0] };
+        errdefer held.end();
+
+        for (requested, 0..) |*mutex, i| {
+            try mutex.lock(io);
+            held.mutexes = requested[0 .. i + 1];
+        }
+
+        return held;
+    }
+
+    pub fn end(self: *ShardLockGuard) void {
+        while (self.mutexes.len > 0) {
+            const last = self.mutexes.len - 1;
+            self.mutexes[last].unlock(self.io);
+            self.mutexes.len = last;
+        }
+    }
+};
 
 pub const PutOptions = struct {
     expires_at: ?time.UnixMs,
     keepttl: bool = false,
 };
-
 pub const RemovalMode = enum {
     expired_only,
     unconditional,
@@ -23,34 +58,57 @@ pub const RemovalMode = enum {
 pub const Visitor = *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void;
 
 pub const VTable = struct {
-    get: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!?entry.Object,
-    put: *const fn (*anyopaque, *const Lock.Tx, []const u8, object.Object, PutOptions) anyerror!entry.Object,
+    get: *const fn (*anyopaque, *const ShardLockGuard, []const u8) anyerror!?entry.Object,
+    put: *const fn (*anyopaque, *const ShardLockGuard, []const u8, object.Object, PutOptions) anyerror!entry.Object,
     // NOTE: remove and removeIfExpired are basically the same.
     // Only difference is intent. The reason we split two functions is
     // because we want to have a bool return for `removeIfExpired` so that the client can utilize that to make subsequent decision
     // and we dont want to pollute `remove`.
     // TODO: Refactor this if we find a better solution
-    remove: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!void,
-    removeIfExpired: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!bool,
-    getExp: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!?entry.ObjectExpiration,
-    setExp: *const fn (*anyopaque, *const Lock.Tx, []const u8, ?time.UnixMs) anyerror!entry.ObjectExpiration,
-    getExpirableCount: *const fn (*anyopaque, *const Lock.Tx) u32,
-    sampleExpirableKey: *const fn (*anyopaque, *const Lock.Tx) anyerror!?[]const u8,
-    tryExpireRandom: *const fn (*anyopaque, *const Lock.Tx) anyerror!?[]const u8,
-    clearExp: *const fn (*anyopaque, *const Lock.Tx, []const u8) anyerror!void,
-    size: *const fn (*anyopaque, *const Lock.Tx) u32,
-    acquire: *const fn (*anyopaque, ?[]const u8) anyerror!Lock.Tx,
-    forEach: *const fn (*anyopaque, *const Lock.Tx, *anyopaque, Visitor) anyerror!void,
+    remove: *const fn (*anyopaque, *const ShardLockGuard, []const u8) anyerror!void,
+    removeIfExpired: *const fn (*anyopaque, *const ShardLockGuard, []const u8) anyerror!bool,
+    getExp: *const fn (*anyopaque, *const ShardLockGuard, []const u8) anyerror!?entry.ObjectExpiration,
+    setExp: *const fn (*anyopaque, *const ShardLockGuard, []const u8, ?time.UnixMs) anyerror!entry.ObjectExpiration,
+    getExpirableCount: *const fn (*anyopaque, *const ShardLockGuard) CountError!u32,
+    sampleExpirableKey: *const fn (*anyopaque, *const ShardLockGuard) anyerror!?[]const u8,
+    tryExpireRandom: *const fn (*anyopaque, *const ShardLockGuard) anyerror!?[]const u8,
+    clearExp: *const fn (*anyopaque, *const ShardLockGuard, []const u8) anyerror!void,
+    size: *const fn (*anyopaque, *const ShardLockGuard) CountError!u32,
+    acquire: *const fn (*anyopaque, Scope) anyerror!ShardLockGuard,
+    forEach: *const fn (*anyopaque, *const ShardLockGuard, *anyopaque, Visitor) anyerror!void,
     deinit: *const fn (*anyopaque) void,
 };
 
 // Keep the key alive and unchanged until end(). Copy borrowed values before ending the transaction.
 pub fn begin(self: Storage, key: []const u8) !KeyTx {
-    return .{ ._owner = self, ._key = key, ._lock_tx = try self.vtable.acquire(self.ptr, key) };
+    return .{ ._owner = self, ._key = key, ._lock_tx = try self.vtable.acquire(self.ptr, .{ .key = key }) };
 }
 
+pub fn beginMaintenance(self: Storage, shard: usize) !MaintenanceTx {
+    if (shard >= self.shard_count) return error.InvalidShard;
+    return .{ ._owner = self, ._lock_tx = try self.vtable.acquire(self.ptr, .{ .shard = shard }) };
+}
+
+pub const MaintenanceTx = struct {
+    _owner: Storage,
+    _lock_tx: ShardLockGuard,
+
+    pub fn count(self: *const MaintenanceTx) CountError!u32 {
+        return self._owner.vtable.getExpirableCount(self._owner.ptr, &self._lock_tx);
+    }
+
+    // The caller owns the returned key.
+    pub fn tryExpireRandom(self: *const MaintenanceTx) !?[]const u8 {
+        return self._owner.vtable.tryExpireRandom(self._owner.ptr, &self._lock_tx);
+    }
+
+    pub fn end(self: *MaintenanceTx) void {
+        self._lock_tx.end();
+    }
+};
+
 pub fn beginAll(self: Storage) !AllTx {
-    return .{ ._owner = self, ._lock_tx = try self.vtable.acquire(self.ptr, null) };
+    return .{ ._owner = self, ._lock_tx = try self.vtable.acquire(self.ptr, .all) };
 }
 
 // Shutdown only, after every storage user has stopped.
@@ -61,7 +119,7 @@ pub fn deinit(self: Storage) void {
 pub const KeyTx = struct {
     _owner: Storage,
     _key: []const u8,
-    _lock_tx: Lock.Tx,
+    _lock_tx: ShardLockGuard,
 
     pub fn end(self: *KeyTx) void {
         self._lock_tx.end();
@@ -70,7 +128,7 @@ pub const KeyTx = struct {
 
 pub const AllTx = struct {
     _owner: Storage,
-    _lock_tx: Lock.Tx,
+    _lock_tx: ShardLockGuard,
 
     pub fn owner(self: *const AllTx) Storage {
         return self._owner;
@@ -120,7 +178,7 @@ pub fn clearExp(self: Storage, tx: *const KeyTx) anyerror!void {
     return self.vtable.clearExp(self.ptr, &tx._lock_tx, tx._key);
 }
 
-pub fn getExpirableCount(self: Storage, tx: *const AllTx) error{TransactionMismatch}!u32 {
+pub fn getExpirableCount(self: Storage, tx: *const AllTx) CountError!u32 {
     try self.checkOwner(tx._owner);
     return self.vtable.getExpirableCount(self.ptr, &tx._lock_tx);
 }
@@ -137,7 +195,7 @@ pub fn tryExpireRandom(self: Storage, tx: *const AllTx) anyerror!?[]const u8 {
     return self.vtable.tryExpireRandom(self.ptr, &tx._lock_tx);
 }
 
-pub fn size(self: Storage, tx: *const AllTx) error{TransactionMismatch}!u32 {
+pub fn size(self: Storage, tx: *const AllTx) CountError!u32 {
     try self.checkOwner(tx._owner);
     return self.vtable.size(self.ptr, &tx._lock_tx);
 }

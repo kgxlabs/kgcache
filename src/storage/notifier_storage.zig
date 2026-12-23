@@ -57,6 +57,7 @@ pub fn storage(self: *NotifierStorage) Storage {
         .ptr = self,
         .vtable = &vtable,
         ._io = self._inner._io,
+        .shard_count = self._inner.shard_count,
     };
 }
 
@@ -78,9 +79,9 @@ pub fn init(
     };
 }
 
-pub fn acquire(ptr: *anyopaque, key: ?[]const u8) anyerror!Lock.Tx {
+pub fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!Storage.ShardLockGuard {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.acquire(self._inner.ptr, key);
+    return self._inner.vtable.acquire(self._inner.ptr, scope);
 }
 
 // TODO: Figure out do we need to clean up our own or not here
@@ -89,7 +90,7 @@ pub fn deinit(ptr: *anyopaque) void {
     return self._inner.deinit();
 }
 
-pub fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.Object {
+pub fn get(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.Object {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     if (self._aof) |aof| {
         const maybe_exp = try self._inner.vtable.getExp(self._inner.ptr, tx, key);
@@ -124,7 +125,7 @@ pub fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry
     return self._inner.vtable.get(self._inner.ptr, tx, key);
 }
 
-pub fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+pub fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
@@ -162,7 +163,7 @@ pub fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.O
 // remove returns void meaning it cannot say if anything was actually deleted.
 // DEL for a missing key gets journaled too. DEL on missing key is idempotent on replay. We have to accept this
 // TODO: make report whether or not if removed something or not.
-pub fn remove(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
+pub fn remove(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
@@ -185,12 +186,12 @@ pub fn remove(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!voi
     self._persistence_state.recordChange();
 }
 
-pub fn removeIfExpired(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!bool {
+pub fn removeIfExpired(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!bool {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
 }
 
-pub fn getExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.ObjectExpiration {
+pub fn getExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.ObjectExpiration {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.getExp(self._inner.ptr, tx, key);
 }
@@ -198,12 +199,12 @@ pub fn getExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?en
 // TODO: setExp doesn't journal. Harmless today since no command reaches this
 // without also writing a value; EXPIRE/PERSIST/GETEX will need to journal
 // from here once they exist.
-pub fn setExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, exp: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+pub fn setExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, exp: ?time.UnixMs) anyerror!entry.ObjectExpiration {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.setExp(self._inner.ptr, tx, key, exp);
 }
 
-pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
+pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
@@ -241,28 +242,28 @@ pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8
     return maybe_key;
 }
 
-pub fn getExpirableCount(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
+pub fn getExpirableCount(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.getExpirableCount(self._inner.ptr, tx);
 }
 
-pub fn sampleExpirableKey(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
+pub fn sampleExpirableKey(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.sampleExpirableKey(self._inner.ptr, tx);
 }
 
 // TODO: same gap as setExp. PERSIST will need to journal from here.
-pub fn clearExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
+pub fn clearExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.clearExp(self._inner.ptr, tx, key);
 }
 
-pub fn size(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
+pub fn size(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.size(self._inner.ptr, tx);
 }
 
-pub fn forEach(ptr: *anyopaque, tx: *const Lock.Tx, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
+pub fn forEach(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.forEach(self._inner.ptr, tx, ctx, visit);
 }
@@ -532,6 +533,32 @@ test "a journal preparation failure leaves a lazily expired key unchanged" {
     try testing.expectEqual(1, try wrapped.size(&tx));
     try testing.expectEqual(1, try wrapped.getExpirableCount(&tx));
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
+}
+
+test "shard maintenance keeps the expired key when journal preparation fails" {
+    const storage_module = @import("../storage.zig");
+    const testing = std.testing;
+    var backend = try storage_module.ComparisonStorage.init(testing.io, testing.allocator, 3);
+    const inner = backend.storage();
+    var state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
+    var journal = FailingJournal.init(testing.io);
+    var notifier = NotifierStorage.init(testing.io, testing.allocator, inner, journal.journal(), &state, 0);
+    const wrapped = notifier.storage();
+    defer wrapped.deinit();
+
+    const shard = blk: {
+        var tx = try inner.begin("expired");
+        defer tx.end();
+        _ = try inner.put(&tx, .{ .string = "value" }, .{ .expires_at = 0 });
+        break :blk tx._lock_tx.first;
+    };
+
+    try testing.expectEqual(inner.shard_count, wrapped.shard_count);
+    var tx = try wrapped.beginMaintenance(shard);
+    defer tx.end();
+    try testing.expectError(error.TestPrepareRecord, tx.tryExpireRandom());
+    try testing.expectEqual(1, try tx.count());
+    try testing.expectEqual(0, state.captureSnapshotChangeCount());
 }
 
 test "a journal preparation failure leaves an actively expired key unchanged" {

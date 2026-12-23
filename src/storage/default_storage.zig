@@ -4,7 +4,6 @@ const entry = @import("../entry.zig");
 const object = @import("../object.zig");
 const time = @import("../time.zig");
 const helpers = @import("../helpers.zig");
-const Lock = @import("../lock.zig");
 
 const DefaultStorage = @This();
 
@@ -12,6 +11,7 @@ const DefaultStorage = @This();
 // `entry.Object.exp_index`. On this 64-bit target the value is 32 bytes. This
 // is only the map value: `StringHashMap` also stores the key slice, metadata,
 // and unused capacity required by its load factor.
+// NOTE: Inline values are safe, but resize or rehash can invalidate getPtr() pointers.
 const EntryObjectMap = std.StringHashMap(entry.Object);
 
 // An expiration record is exactly 24 bytes on this 64-bit target: a 16-byte
@@ -22,7 +22,7 @@ const Expirables = std.ArrayList(entry.ObjectExpiration);
 
 _allocator: std.mem.Allocator,
 _io: std.Io,
-_lock: Lock,
+_mutex: std.Io.Mutex = .init,
 _entry_map: EntryObjectMap,
 _expirables: Expirables,
 
@@ -58,15 +58,15 @@ pub fn init(
     return .{
         ._allocator = allocator,
         ._io = io,
-        ._lock = Lock.init(io),
         ._entry_map = EntryObjectMap.init(allocator),
         ._expirables = .empty,
     };
 }
 
-pub fn acquire(ptr: *anyopaque, _: ?[]const u8) anyerror!Lock.Tx {
+pub fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!Storage.ShardLockGuard {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
-    return self._lock.begin();
+    if (scope == .shard and scope.shard != 0) return error.InvalidShard;
+    return Storage.ShardLockGuard.acquire(self._io, (&self._mutex)[0..1], 0, 1);
 }
 
 pub fn deinit(ptr: *anyopaque) void {
@@ -97,7 +97,7 @@ pub fn deinit(ptr: *anyopaque) void {
 // already-observable `removeIfExpired` first, then delegate the plain
 // lookup to this `get`, so the lazy-expiration delete goes through the same
 // notification path a `DEL` would.
-pub fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.Object {
+pub fn get(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.Object {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
 
     const is_removed = removeByKey(self, tx, key, .expired_only);
@@ -110,7 +110,7 @@ pub fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry
     return value;
 }
 
-pub fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+pub fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     const string_value = switch (value) {
         .string => |string| string,
@@ -188,32 +188,32 @@ pub fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.O
     return entry_object;
 }
 
-pub fn remove(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
+pub fn remove(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     _ = removeByKey(self, tx, key, .unconditional);
     return;
 }
 
-pub fn removeIfExpired(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!bool {
+pub fn removeIfExpired(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!bool {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     return removeByKey(self, tx, key, .expired_only);
 }
 
-pub fn getExp(ptr: *anyopaque, _: *const Lock.Tx, key: []const u8) anyerror!?entry.ObjectExpiration {
+pub fn getExp(ptr: *anyopaque, _: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.ObjectExpiration {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     const existing = self._entry_map.get(key) orelse return null;
     const index = existing.exp_index orelse return null;
     return self._expirables.items[index];
 }
 
-pub fn setExp(_: *anyopaque, _: *const Lock.Tx, _: []const u8, _: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+pub fn setExp(_: *anyopaque, _: *const Storage.ShardLockGuard, _: []const u8, _: ?time.UnixMs) anyerror!entry.ObjectExpiration {
     return entry.ObjectExpiration{
         .key = "foo",
         .expires_at = 1785000509089,
     };
 }
 
-pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
+pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     const owned_key = try sampleExpirableKey(ptr, tx) orelse return null;
     errdefer self._allocator.free(owned_key);
@@ -227,7 +227,7 @@ pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8
     return owned_key;
 }
 
-pub fn sampleExpirableKey(ptr: *anyopaque, _: *const Lock.Tx) anyerror!?[]const u8 {
+pub fn sampleExpirableKey(ptr: *anyopaque, _: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     if (self._expirables.items.len == 0) {
         return null;
@@ -245,16 +245,16 @@ pub fn sampleExpirableKey(ptr: *anyopaque, _: *const Lock.Tx) anyerror!?[]const 
     return try self._allocator.dupe(u8, self._expirables.items[random_index].key);
 }
 
-pub fn getExpirableCount(ptr: *anyopaque, _: *const Lock.Tx) u32 {
+pub fn getExpirableCount(ptr: *anyopaque, _: *const Storage.ShardLockGuard) Storage.CountError!u32 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     return @intCast(self._expirables.items.len);
 }
 
-pub fn clearExp(_: *anyopaque, _: *const Lock.Tx, _: []const u8) anyerror!void {
+pub fn clearExp(_: *anyopaque, _: *const Storage.ShardLockGuard, _: []const u8) anyerror!void {
     return;
 }
 
-pub fn forEach(ptr: *anyopaque, _: *const Lock.Tx, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
+pub fn forEach(ptr: *anyopaque, _: *const Storage.ShardLockGuard, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
 
     var iterator = self._entry_map.iterator();
@@ -279,14 +279,14 @@ pub fn forEach(ptr: *anyopaque, _: *const Lock.Tx, ctx: *anyopaque, visit: Stora
     }
 }
 
-pub fn size(ptr: *anyopaque, _: *const Lock.Tx) u32 {
+pub fn size(ptr: *anyopaque, _: *const Storage.ShardLockGuard) Storage.CountError!u32 {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
     return @intCast(self._entry_map.count());
 }
 
 // TODO: The only reason we return bool from this function is to support get method
 // Find a way to support get method without exposing bool
-fn removeByKey(self: *DefaultStorage, tx: *const Lock.Tx, key: []const u8, mode: Storage.RemovalMode) bool {
+fn removeByKey(self: *DefaultStorage, tx: *const Storage.ShardLockGuard, key: []const u8, mode: Storage.RemovalMode) bool {
     const entry_object = self._entry_map.getPtr(key) orelse return false;
 
     if (mode == .expired_only) {
@@ -311,7 +311,7 @@ fn removeByKey(self: *DefaultStorage, tx: *const Lock.Tx, key: []const u8, mode:
 
 // Move the last item to index and overwrite it and then pop the last item hole
 // NOTE: This is not a actual swap but rather make the hole and pop it
-fn swapRemoveExpiration(self: *DefaultStorage, _: *const Lock.Tx, entry_object: *entry.Object) void {
+fn swapRemoveExpiration(self: *DefaultStorage, _: *const Storage.ShardLockGuard, entry_object: *entry.Object) void {
     const index = entry_object.exp_index orelse return;
     const last_index = self._expirables.items.len - 1;
 
