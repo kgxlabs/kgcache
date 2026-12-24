@@ -65,8 +65,7 @@ pub fn init(
 
 pub fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!Storage.ShardLockGuard {
     const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
-    if (scope == .shard and scope.shard != 0) return error.InvalidShard;
-    return Storage.ShardLockGuard.acquire(self._io, (&self._mutex)[0..1], 0, 1);
+    return Storage.ShardLockGuard.acquire(self._io, self._allocator, (&self._mutex)[0..1], scope);
 }
 
 pub fn deinit(ptr: *anyopaque) void {
@@ -353,7 +352,7 @@ test "tryExpireRandom returns an owned copy of the removed key" {
     var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.putAt(&tx, "expiring", .{ .string = "value" }, .{
+    _ = try backend_storage.put(&tx, "expiring", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
 
@@ -374,8 +373,8 @@ test "size counts all stored entries, not just expirable ones" {
     var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.putAt(&tx, "persistent", .{ .string = "value" }, .{ .expires_at = null });
-    _ = try backend_storage.putAt(&tx, "expiring", .{ .string = "value" }, .{
+    _ = try backend_storage.put(&tx, "persistent", .{ .string = "value" }, .{ .expires_at = null });
+    _ = try backend_storage.put(&tx, "expiring", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) + 1_000,
     });
 
@@ -392,10 +391,10 @@ test "unconditional removal deletes a persistent entry" {
     var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.putAt(&tx, "persistent", .{ .string = "value" }, .{ .expires_at = null });
-    try backend_storage.removeAt(&tx, "persistent");
+    _ = try backend_storage.put(&tx, "persistent", .{ .string = "value" }, .{ .expires_at = null });
+    try backend_storage.remove(&tx, "persistent");
 
-    try testing.expect(try backend_storage.getAt(&tx, "persistent") == null);
+    try testing.expect(try backend_storage.get(&tx, "persistent") == null);
     try testing.expectEqual(0, try backend_storage.size(&tx));
     try testing.expectEqual(0, try backend_storage.getExpirableCount(&tx));
 }
@@ -411,13 +410,13 @@ test "removing an expiration keeps the moved entry index valid" {
     defer tx.end();
 
     const expires_at = time.nowMs(testing.io) + 60_000;
-    _ = try backend_storage.putAt(&tx, "first", .{ .string = "one" }, .{ .expires_at = expires_at });
-    _ = try backend_storage.putAt(&tx, "second", .{ .string = "two" }, .{ .expires_at = expires_at });
+    _ = try backend_storage.put(&tx, "first", .{ .string = "one" }, .{ .expires_at = expires_at });
+    _ = try backend_storage.put(&tx, "second", .{ .string = "two" }, .{ .expires_at = expires_at });
 
-    try backend_storage.removeAt(&tx, "first");
-    _ = try backend_storage.putAt(&tx, "second", .{ .string = "updated" }, .{ .expires_at = expires_at + 1 });
+    try backend_storage.remove(&tx, "first");
+    _ = try backend_storage.put(&tx, "second", .{ .string = "updated" }, .{ .expires_at = expires_at + 1 });
 
-    const second = try backend_storage.getAt(&tx, "second") orelse return error.TestUnexpectedResult;
+    const second = try backend_storage.get(&tx, "second") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("updated", second.value.string);
     try testing.expectEqual(1, try backend_storage.size(&tx));
     try testing.expectEqual(1, try backend_storage.getExpirableCount(&tx));
@@ -433,11 +432,11 @@ test "expired entries are removed when read and no longer counted" {
     var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.putAt(&tx, "expired", .{ .string = "value" }, .{
+    _ = try backend_storage.put(&tx, "expired", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
 
-    try testing.expect(try backend_storage.getAt(&tx, "expired") == null);
+    try testing.expect(try backend_storage.get(&tx, "expired") == null);
     try testing.expectEqual(0, try backend_storage.size(&tx));
     try testing.expectEqual(0, try backend_storage.getExpirableCount(&tx));
 }
@@ -450,11 +449,11 @@ test "ending a storage session allows another session to begin" {
     defer backend_storage.deinit();
 
     var first = try backend_storage.begin("key");
-    _ = try backend_storage.put(&first, .{ .string = "value" }, .{ .expires_at = null });
+    _ = try backend_storage.put(&first, "key", .{ .string = "value" }, .{ .expires_at = null });
     first.end();
 
     var second = try backend_storage.begin("key");
-    const stored = try backend_storage.get(&second) orelse return error.TestUnexpectedResult;
+    const stored = try backend_storage.get(&second, "key") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("value", stored.value.string);
     second.end();
 }
@@ -470,8 +469,8 @@ test "forEach visits every stored entry with its value and expiration" {
     defer tx.end();
 
     const expires_at = time.nowMs(testing.io) + 60_000;
-    _ = try backend_storage.putAt(&tx, "persistent", .{ .string = "one" }, .{ .expires_at = null });
-    _ = try backend_storage.putAt(&tx, "expiring", .{ .string = "two" }, .{ .expires_at = expires_at });
+    _ = try backend_storage.put(&tx, "persistent", .{ .string = "one" }, .{ .expires_at = null });
+    _ = try backend_storage.put(&tx, "expiring", .{ .string = "two" }, .{ .expires_at = expires_at });
 
     var seen = std.StringHashMap(?time.UnixMs).init(testing.allocator);
     defer seen.deinit();
@@ -493,10 +492,10 @@ test "forEach skips entries that are past their expiration" {
     var tx = try backend_storage.beginAll();
     defer tx.end();
 
-    _ = try backend_storage.putAt(&tx, "expired", .{ .string = "value" }, .{
+    _ = try backend_storage.put(&tx, "expired", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
-    _ = try backend_storage.putAt(&tx, "fresh", .{ .string = "value" }, .{ .expires_at = null });
+    _ = try backend_storage.put(&tx, "fresh", .{ .string = "value" }, .{ .expires_at = null });
 
     var seen = std.StringHashMap(?time.UnixMs).init(testing.allocator);
     defer seen.deinit();
@@ -521,7 +520,7 @@ test "active expiration releases its storage session on success" {
     defer backend_storage.deinit();
 
     var put_tx = try backend_storage.begin("expiring");
-    _ = try backend_storage.put(&put_tx, .{ .string = "value" }, .{
+    _ = try backend_storage.put(&put_tx, "expiring", .{ .string = "value" }, .{
         .expires_at = time.nowMs(testing.io) - 1,
     });
     put_tx.end();
@@ -532,6 +531,6 @@ test "active expiration releases its storage session on success" {
     expiration_tx.end();
 
     var next_tx = try backend_storage.begin("expiring");
-    try testing.expect(try backend_storage.get(&next_tx) == null);
+    try testing.expect(try backend_storage.get(&next_tx, "expiring") == null);
     next_tx.end();
 }

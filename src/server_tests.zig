@@ -302,7 +302,7 @@ fn writeKgcSnapshotWithFooBar(io: std.Io, allocator: std.mem.Allocator, path: []
     var kgc_backend = try persistence.KgcPersistence.init(io, allocator, &persistence_state, path);
     var tx = try backend_storage.beginAll();
     defer tx.end();
-    _ = try backend_storage.putAt(&tx, "foo", .{ .string = "bar" }, .{ .expires_at = null });
+    _ = try backend_storage.put(&tx, "foo", .{ .string = "bar" }, .{ .expires_at = null });
     try kgc_backend.snapshot().save(&.{tx});
 }
 
@@ -654,7 +654,7 @@ test "writes survive a simulated restart" {
 
     var tx = try second._data_storages[1].begin("expiring");
     defer tx.end();
-    const expiration = try second._data_storages[1].getExp(&tx) orelse return error.TestUnexpectedResult;
+    const expiration = try second._data_storages[1].getExp(&tx, "expiring") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(expires_at, expiration.expires_at);
 }
 

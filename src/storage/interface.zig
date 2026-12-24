@@ -2,6 +2,7 @@ const std = @import("std");
 const entry = @import("../entry.zig");
 const object = @import("../object.zig");
 const time = @import("../time.zig");
+const concurrent_map = @import("concurrent_map.zig");
 
 const Storage = @This();
 
@@ -12,39 +13,8 @@ shard_count: usize = 1,
 
 pub const CountError = error{ TransactionMismatch, Overflow };
 
-pub const Scope = union(enum) {
-    key: []const u8,
-    shard: usize,
-    all,
-};
-
-// The mutex slice stays at a fixed address for the storage lifetime.
-pub const ShardLockGuard = struct {
-    io: std.Io,
-    first: usize,
-    mutexes: []std.Io.Mutex,
-
-    pub fn acquire(io: std.Io, mutexes: []std.Io.Mutex, first: usize, count: usize) std.Io.Cancelable!ShardLockGuard {
-        const requested = mutexes[first..][0..count];
-        var held: ShardLockGuard = .{ .io = io, .first = first, .mutexes = requested[0..0] };
-        errdefer held.end();
-
-        for (requested, 0..) |*mutex, i| {
-            try mutex.lock(io);
-            held.mutexes = requested[0 .. i + 1];
-        }
-
-        return held;
-    }
-
-    pub fn end(self: *ShardLockGuard) void {
-        while (self.mutexes.len > 0) {
-            const last = self.mutexes.len - 1;
-            self.mutexes[last].unlock(self.io);
-            self.mutexes.len = last;
-        }
-    }
-};
+pub const ShardLockGuard = concurrent_map.ShardLockGuard;
+pub const Scope = ShardLockGuard.Scope;
 
 pub const PutOptions = struct {
     expires_at: ?time.UnixMs,
@@ -79,30 +49,35 @@ pub const VTable = struct {
     deinit: *const fn (*anyopaque) void,
 };
 
+pub fn shardIndex(self: Storage, key: []const u8) usize {
+    if (self.shard_count == 1) return 0;
+    // Use a different seed from the data map's bucket hash.
+    return @intCast(std.hash.Wyhash.hash(1, key) % self.shard_count);
+}
+
 // Keep the key alive and unchanged until end(). Copy borrowed values before ending the transaction.
 pub fn begin(self: Storage, key: []const u8) !KeyTx {
-    return .{ ._owner = self, ._key = key, ._lock_tx = try self.vtable.acquire(self.ptr, .{ .key = key }) };
+    return .{
+        ._owner = self,
+        ._key = key,
+        ._lock_tx = try self.vtable.acquire(self.ptr, .{ .shards = &.{self.shardIndex(key)} }),
+    };
 }
 
-pub fn beginMaintenance(self: Storage, shard: usize) !MaintenanceTx {
-    if (shard >= self.shard_count) return error.InvalidShard;
-    return .{ ._owner = self, ._lock_tx = try self.vtable.acquire(self.ptr, .{ .shard = shard }) };
+pub fn beginShard(self: Storage, shard: usize) !ShardTx {
+    return self.beginShards(&.{shard});
 }
 
-pub const MaintenanceTx = struct {
+// IDs can be unsorted or repeated. The transaction owns its selection until end().
+pub fn beginShards(self: Storage, ids: []const usize) !ShardTx {
+    return .{ ._owner = self, ._lock_tx = try self.vtable.acquire(self.ptr, .{ .shards = ids }) };
+}
+
+pub const ShardTx = struct {
     _owner: Storage,
     _lock_tx: ShardLockGuard,
 
-    pub fn count(self: *const MaintenanceTx) CountError!u32 {
-        return self._owner.vtable.getExpirableCount(self._owner.ptr, &self._lock_tx);
-    }
-
-    // The caller owns the returned key.
-    pub fn tryExpireRandom(self: *const MaintenanceTx) !?[]const u8 {
-        return self._owner.vtable.tryExpireRandom(self._owner.ptr, &self._lock_tx);
-    }
-
-    pub fn end(self: *MaintenanceTx) void {
+    pub fn end(self: *ShardTx) void {
         self._lock_tx.end();
     }
 };
@@ -139,90 +114,88 @@ pub const AllTx = struct {
     }
 };
 
-fn checkOwner(self: Storage, owner: Storage) error{TransactionMismatch}!void {
-    if (self.ptr != owner.ptr or self.vtable != owner.vtable) return error.TransactionMismatch;
+fn checkTransaction(self: Storage, tx: anytype) error{TransactionMismatch}!void {
+    if (self.ptr != tx._owner.ptr or self.vtable != tx._owner.vtable or tx._lock_tx.held_count == 0)
+        return error.TransactionMismatch;
 }
 
-pub fn get(self: Storage, tx: *const KeyTx) anyerror!?entry.Object {
-    try self.checkOwner(tx._owner);
-    return self.vtable.get(self.ptr, &tx._lock_tx, tx._key);
+fn checkKey(self: Storage, tx: anytype, key: []const u8) error{TransactionMismatch}!void {
+    try self.checkTransaction(tx);
+    switch (@TypeOf(tx.*)) {
+        KeyTx => if (!std.mem.eql(u8, tx._key, key)) return error.TransactionMismatch,
+        ShardTx => if (!tx._lock_tx.contains(self.shardIndex(key))) return error.TransactionMismatch,
+        AllTx => {},
+        else => @compileError("expected a storage transaction pointer"),
+    }
 }
 
-pub fn put(self: Storage, tx: *const KeyTx, value: object.Object, options: PutOptions) anyerror!entry.Object {
-    try self.checkOwner(tx._owner);
-    return self.vtable.put(self.ptr, &tx._lock_tx, tx._key, value, options);
+fn checkExpirationScope(self: Storage, tx: anytype) error{TransactionMismatch}!void {
+    switch (@TypeOf(tx.*)) {
+        ShardTx, AllTx => try self.checkTransaction(tx),
+        else => @compileError("expiration sampling requires a shard or all-shard transaction"),
+    }
 }
 
-pub fn remove(self: Storage, tx: *const KeyTx) anyerror!void {
-    try self.checkOwner(tx._owner);
-    return self.vtable.remove(self.ptr, &tx._lock_tx, tx._key);
+pub fn get(self: Storage, tx: anytype, key: []const u8) anyerror!?entry.Object {
+    try self.checkKey(tx, key);
+    return self.vtable.get(self.ptr, &tx._lock_tx, key);
 }
 
-pub fn removeIfExpired(self: Storage, tx: *const KeyTx) anyerror!bool {
-    try self.checkOwner(tx._owner);
-    return self.vtable.removeIfExpired(self.ptr, &tx._lock_tx, tx._key);
+pub fn put(self: Storage, tx: anytype, key: []const u8, value: object.Object, options: PutOptions) anyerror!entry.Object {
+    try self.checkKey(tx, key);
+    return self.vtable.put(self.ptr, &tx._lock_tx, key, value, options);
 }
 
-pub fn getExp(self: Storage, tx: *const KeyTx) anyerror!?entry.ObjectExpiration {
-    try self.checkOwner(tx._owner);
-    return self.vtable.getExp(self.ptr, &tx._lock_tx, tx._key);
+pub fn remove(self: Storage, tx: anytype, key: []const u8) anyerror!void {
+    try self.checkKey(tx, key);
+    return self.vtable.remove(self.ptr, &tx._lock_tx, key);
 }
 
-pub fn setExp(self: Storage, tx: *const KeyTx, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
-    try self.checkOwner(tx._owner);
-    return self.vtable.setExp(self.ptr, &tx._lock_tx, tx._key, expires_at);
+pub fn removeIfExpired(self: Storage, tx: anytype, key: []const u8) anyerror!bool {
+    try self.checkKey(tx, key);
+    return self.vtable.removeIfExpired(self.ptr, &tx._lock_tx, key);
 }
 
-pub fn clearExp(self: Storage, tx: *const KeyTx) anyerror!void {
-    try self.checkOwner(tx._owner);
-    return self.vtable.clearExp(self.ptr, &tx._lock_tx, tx._key);
+pub fn getExp(self: Storage, tx: anytype, key: []const u8) anyerror!?entry.ObjectExpiration {
+    try self.checkKey(tx, key);
+    return self.vtable.getExp(self.ptr, &tx._lock_tx, key);
 }
 
-pub fn getExpirableCount(self: Storage, tx: *const AllTx) CountError!u32 {
-    try self.checkOwner(tx._owner);
+pub fn setExp(self: Storage, tx: anytype, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+    try self.checkKey(tx, key);
+    return self.vtable.setExp(self.ptr, &tx._lock_tx, key, expires_at);
+}
+
+pub fn clearExp(self: Storage, tx: anytype, key: []const u8) anyerror!void {
+    try self.checkKey(tx, key);
+    return self.vtable.clearExp(self.ptr, &tx._lock_tx, key);
+}
+
+pub fn getExpirableCount(self: Storage, tx: anytype) CountError!u32 {
+    try self.checkExpirationScope(tx);
     return self.vtable.getExpirableCount(self.ptr, &tx._lock_tx);
 }
 
 // Free the returned key with the storage allocator.
-pub fn sampleExpirableKey(self: Storage, tx: *const AllTx) anyerror!?[]const u8 {
-    try self.checkOwner(tx._owner);
+pub fn sampleExpirableKey(self: Storage, tx: anytype) anyerror!?[]const u8 {
+    try self.checkExpirationScope(tx);
     return self.vtable.sampleExpirableKey(self.ptr, &tx._lock_tx);
 }
 
 // Free the returned key with the storage allocator.
-pub fn tryExpireRandom(self: Storage, tx: *const AllTx) anyerror!?[]const u8 {
-    try self.checkOwner(tx._owner);
+pub fn tryExpireRandom(self: Storage, tx: anytype) anyerror!?[]const u8 {
+    try self.checkExpirationScope(tx);
     return self.vtable.tryExpireRandom(self.ptr, &tx._lock_tx);
 }
 
 pub fn size(self: Storage, tx: *const AllTx) CountError!u32 {
-    try self.checkOwner(tx._owner);
+    try self.checkTransaction(tx);
     return self.vtable.size(self.ptr, &tx._lock_tx);
 }
 
 pub fn forEach(self: Storage, tx: *const AllTx, ctx: *anyopaque, visit: Visitor) anyerror!void {
-    try self.checkOwner(tx._owner);
+    try self.checkTransaction(tx);
     return self.vtable.forEach(self.ptr, &tx._lock_tx, ctx, visit);
-}
-
-pub fn getAt(self: Storage, tx: *const AllTx, key: []const u8) anyerror!?entry.Object {
-    try self.checkOwner(tx._owner);
-    return self.vtable.get(self.ptr, &tx._lock_tx, key);
-}
-
-pub fn putAt(self: Storage, tx: *const AllTx, key: []const u8, value: object.Object, options: PutOptions) anyerror!entry.Object {
-    try self.checkOwner(tx._owner);
-    return self.vtable.put(self.ptr, &tx._lock_tx, key, value, options);
-}
-
-pub fn removeAt(self: Storage, tx: *const AllTx, key: []const u8) anyerror!void {
-    try self.checkOwner(tx._owner);
-    return self.vtable.remove(self.ptr, &tx._lock_tx, key);
-}
-
-pub fn getExpAt(self: Storage, tx: *const AllTx, key: []const u8) anyerror!?entry.ObjectExpiration {
-    try self.checkOwner(tx._owner);
-    return self.vtable.getExp(self.ptr, &tx._lock_tx, key);
 }
 
 // Callers supply databases in ascending index order.
