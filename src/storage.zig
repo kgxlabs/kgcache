@@ -4,4 +4,4 @@ pub const NotifierStorage = @import("storage/notifier_storage.zig");
 const concurrent_map = @import("storage/concurrent_map.zig");
 const shard_storage = @import("storage/shard_storage.zig");
 
-pub const ComparisonStorage = concurrent_map.ConcurrentMap(shard_storage.ShardStorage(shard_storage.TtlIndex));
+pub const ConcurrentStorage = concurrent_map.ConcurrentMap(shard_storage.ShardStorage(shard_storage.TtlIndex));
