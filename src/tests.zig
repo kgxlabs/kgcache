@@ -40,6 +40,7 @@ test {
     _ = @import("entry.zig");
     _ = @import("lock.zig");
     _ = @import("storage/default_storage.zig");
+    _ = @import("storage/concurrent_storage_tests.zig");
     _ = @import("storage/notifier_storage.zig");
     _ = @import("object.zig");
     _ = @import("expiration.zig");

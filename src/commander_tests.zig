@@ -405,9 +405,9 @@ test "invalid SET options preserve existing values and expiration and do not cre
 
             var tx = try storage.beginAll();
             defer tx.end();
-            const expiration = try storage.getExpAt(&tx, "key") orelse return error.TestUnexpectedResult;
+            const expiration = try storage.getExp(&tx, "key") orelse return error.TestUnexpectedResult;
             try testing.expectEqual(original_expiry, expiration.expires_at);
-            try testing.expect(try storage.getExpAt(&tx, "missing") == null);
+            try testing.expect(try storage.getExp(&tx, "missing") == null);
         }
     }
 }

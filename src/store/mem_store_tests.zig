@@ -1,5 +1,4 @@
 const std = @import("std");
-const Lock = @import("../lock.zig");
 const Store = @import("interface.zig");
 const Storage = @import("../storage/interface.zig");
 const DefaultStorage = @import("../storage/default_storage.zig");
@@ -38,6 +37,7 @@ const BeginProbeStorage = struct {
             .ptr = self,
             .vtable = &probe_vtable,
             ._io = self.inner._io,
+            .shard_count = self.inner.shard_count,
         };
     }
 
@@ -45,70 +45,70 @@ const BeginProbeStorage = struct {
         self.attempting.store(false, .release);
     }
 
-    fn acquire(ptr: *anyopaque, key: ?[]const u8) anyerror!Lock.Tx {
+    fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!Storage.ShardLockGuard {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         self.attempting.store(true, .release);
-        return self.inner.vtable.acquire(self.inner.ptr, key);
+        return self.inner.vtable.acquire(self.inner.ptr, scope);
     }
 
-    fn get(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.Object {
+    fn get(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.Object {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.get(self.inner.ptr, tx, key);
     }
 
-    fn put(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+    fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.put(self.inner.ptr, tx, key, value, options);
     }
 
-    fn remove(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
+    fn remove(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.remove(self.inner.ptr, tx, key);
     }
 
-    fn removeIfExpired(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!bool {
+    fn removeIfExpired(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!bool {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.removeIfExpired(self.inner.ptr, tx, key);
     }
 
-    fn getExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!?entry.ObjectExpiration {
+    fn getExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.ObjectExpiration {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.getExp(self.inner.ptr, tx, key);
     }
 
-    fn setExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+    fn setExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.setExp(self.inner.ptr, tx, key, expires_at);
     }
 
-    fn getExpirableCount(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
+    fn getExpirableCount(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.getExpirableCount(self.inner.ptr, tx);
     }
 
-    fn sampleExpirableKey(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
+    fn sampleExpirableKey(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.sampleExpirableKey(self.inner.ptr, tx);
     }
 
-    fn tryExpireRandom(ptr: *anyopaque, tx: *const Lock.Tx) anyerror!?[]const u8 {
+    fn tryExpireRandom(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.tryExpireRandom(self.inner.ptr, tx);
     }
 
-    fn clearExp(ptr: *anyopaque, tx: *const Lock.Tx, key: []const u8) anyerror!void {
+    fn clearExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.clearExp(self.inner.ptr, tx, key);
     }
 
-    fn size(ptr: *anyopaque, tx: *const Lock.Tx) u32 {
+    fn size(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         return self.inner.vtable.size(self.inner.ptr, tx);
     }
 
     fn forEach(
         ptr: *anyopaque,
-        tx: *const Lock.Tx,
+        tx: *const Storage.ShardLockGuard,
         ctx: *anyopaque,
         visit: Storage.Visitor,
     ) anyerror!void {
@@ -406,13 +406,13 @@ test "save then load round-trips across databases" {
     {
         var tx = try fresh_zero_storage.begin("foo");
         defer tx.end();
-        const loaded_foo = try fresh_zero_storage.get(&tx) orelse return error.TestUnexpectedResult;
+        const loaded_foo = try fresh_zero_storage.get(&tx, "foo") orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded_foo.value, "bar");
     }
     {
         var tx = try fresh_one_storage.beginAll();
         defer tx.end();
-        const loaded_baz = try fresh_one_storage.getAt(&tx, "baz") orelse return error.TestUnexpectedResult;
+        const loaded_baz = try fresh_one_storage.get(&tx, "baz") orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded_baz.value, "qux");
         try testing.expectEqual(1, try fresh_one_storage.getExpirableCount(&tx));
     }
@@ -641,7 +641,7 @@ test "concurrent KGC snapshot contains one complete submitted value" {
 
     var tx = try fresh_storage.begin("key");
     defer tx.end();
-    const loaded = try fresh_storage.get(&tx) orelse return error.TestUnexpectedResult;
+    const loaded = try fresh_storage.get(&tx, "key") orelse return error.TestUnexpectedResult;
     switch (loaded.value) {
         .string => |value| try testing.expect(std.mem.eql(u8, value, first) or std.mem.eql(u8, value, second)),
     }
@@ -811,13 +811,13 @@ test "KGC bgsave waits for active Storage work and preserves all databases" {
     {
         var tx = try fresh_zero_storage.begin("zero");
         defer tx.end();
-        const loaded = try fresh_zero_storage.get(&tx) orelse return error.TestUnexpectedResult;
+        const loaded = try fresh_zero_storage.get(&tx, "zero") orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded.value, "first");
     }
     {
         var tx = try fresh_one_storage.begin("one");
         defer tx.end();
-        const loaded = try fresh_one_storage.get(&tx) orelse return error.TestUnexpectedResult;
+        const loaded = try fresh_one_storage.get(&tx, "one") orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded.value, "second");
     }
 }
