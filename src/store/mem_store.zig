@@ -60,7 +60,7 @@ pub fn get(ptr: *anyopaque, key: []const u8, db_index: u32) anyerror!?object.Own
     var tx = try storage.begin(key);
     defer tx.end();
 
-    const maybe_value = try storage.get(&tx);
+    const maybe_value = try storage.get(&tx, key);
     const value = maybe_value orelse return null;
     return try object.Owned.clone(self._allocator, value.value);
 }
@@ -79,7 +79,7 @@ pub fn set(ptr: *anyopaque, req: Request.SetRequest, db_index: u32) anyerror!Sto
     var tx = try storage.begin(req.key);
     defer tx.end();
 
-    const existing_entry = try storage.get(&tx);
+    const existing_entry = try storage.get(&tx, req.key);
     if (existing_entry != null and shouldSkipIfExist(req.condition)) {
         return .{
             .outcome = .not_applied,
@@ -101,7 +101,7 @@ pub fn set(ptr: *anyopaque, req: Request.SetRequest, db_index: u32) anyerror!Sto
     );
     errdefer if (response) |*value| value.deinit();
 
-    _ = try storage.put(&tx, .{
+    _ = try storage.put(&tx, req.key, .{
         .string = req.value,
     }, .{
         .expires_at = req.expires_at,
@@ -121,8 +121,8 @@ pub fn remove(ptr: *anyopaque, key: []const u8, db_index: u32) anyerror!Store.Re
     var tx = try storage.begin(key);
     defer tx.end();
 
-    const existed = try storage.get(&tx);
-    try storage.remove(&tx);
+    const existed = try storage.get(&tx, key);
+    try storage.remove(&tx, key);
 
     return .{
         .outcome = if (existed != null) .applied else .not_applied,
