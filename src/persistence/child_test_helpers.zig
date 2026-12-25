@@ -1,5 +1,5 @@
 const std = @import("std");
-const Lock = @import("../lock.zig");
+const StorageInterface = @import("../storage/interface.zig");
 const logging = @import("../logger.zig");
 const PersistenceState = @import("../persistence_state.zig");
 const object = @import("../object.zig");
@@ -53,7 +53,7 @@ pub const ChildLogger = struct {
     }
 };
 
-pub fn failVisit(_: *anyopaque, _: *const Lock.Tx, _: *anyopaque, _: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void) anyerror!void {
+pub fn failVisit(_: *anyopaque, _: *const StorageInterface.ShardLockGuard, _: *anyopaque, _: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void) anyerror!void {
     return error.TestChildWork;
 }
 

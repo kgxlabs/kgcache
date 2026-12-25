@@ -330,7 +330,7 @@ fn applyRecord(ctx: *anyopaque, record: KgcDecoder.Record) anyerror!void {
     var tx = try target.begin(record.key);
     defer tx.end();
 
-    _ = try target.put(&tx, record.value, .{ .expires_at = record.exp });
+    _ = try target.put(&tx, record.key, record.value, .{ .expires_at = record.exp });
 }
 
 fn readFromDisk(self: *KgcBackend) ![]u8 {
