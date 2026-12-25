@@ -1006,7 +1006,7 @@ fn expectBackgroundRewriteFailure(comptime mode: @import("child_test_helpers.zig
             {
                 var tx = try data_storage.begin("key");
                 defer tx.end();
-                _ = try data_storage.put(&tx, .{ .string = "value" }, .{ .expires_at = null });
+                _ = try data_storage.put(&tx, "key", .{ .string = "value" }, .{ .expires_at = null });
             }
             var failing_vtable = data_storage.vtable.*;
             failing_vtable.forEach = child_tests.failVisit;

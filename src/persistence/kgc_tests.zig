@@ -1,5 +1,5 @@
 const std = @import("std");
-const Lock = @import("../lock.zig");
+const StorageInterface = @import("../storage/interface.zig");
 const Snapshot = @import("snapshot_interface.zig");
 const object = @import("../object.zig");
 const time = @import("../time.zig");
@@ -84,7 +84,7 @@ test "a successful save replaces the previous snapshot" {
     {
         var tx = try source_storage.beginAll();
         defer tx.end();
-        _ = try source_storage.putAt(&tx, "key", .{ .string = "old" }, .{ .expires_at = null });
+        _ = try source_storage.put(&tx, "key", .{ .string = "old" }, .{ .expires_at = null });
 
         try backend_instance.snapshot().save(&.{tx});
     }
@@ -92,7 +92,7 @@ test "a successful save replaces the previous snapshot" {
     {
         var tx = try source_storage.beginAll();
         defer tx.end();
-        _ = try source_storage.putAt(&tx, "key", .{ .string = "new" }, .{ .expires_at = null });
+        _ = try source_storage.put(&tx, "key", .{ .string = "new" }, .{ .expires_at = null });
 
         try backend_instance.snapshot().save(&.{tx});
     }
@@ -104,7 +104,7 @@ test "a successful save replaces the previous snapshot" {
 
     var tx = try restored_storage.begin("key");
     defer tx.end();
-    const loaded = try restored_storage.get(&tx) orelse return error.TestUnexpectedResult;
+    const loaded = try restored_storage.get(&tx, "key") orelse return error.TestUnexpectedResult;
     switch (loaded.value) {
         .string => |value| try testing.expectEqualStrings("new", value),
     }
@@ -226,7 +226,7 @@ test "storage visitor failure keeps the previous snapshot and removes encoder st
     {
         var tx = try data_storage.begin("key");
         defer tx.end();
-        _ = try data_storage.put(&tx, .{ .string = "old" }, .{ .expires_at = null });
+        _ = try data_storage.put(&tx, "key", .{ .string = "old" }, .{ .expires_at = null });
     }
 
     var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
@@ -243,7 +243,7 @@ test "storage visitor failure keeps the previous snapshot and removes encoder st
 
     var failing_vtable = data_storage.vtable.*;
     failing_vtable.forEach = struct {
-        fn fail(_: *anyopaque, _: *const Lock.Tx, _: *anyopaque, _: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void) anyerror!void {
+        fn fail(_: *anyopaque, _: *const StorageInterface.ShardLockGuard, _: *anyopaque, _: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void) anyerror!void {
             return error.TestStorageVisit;
         }
     }.fail;
@@ -295,7 +295,7 @@ fn expectBackgroundSaveFailure(mode: @import("child_test_helpers.zig").ChildLogg
     {
         var tx = try data_storage.begin("key");
         defer tx.end();
-        _ = try data_storage.put(&tx, .{ .string = "value" }, .{ .expires_at = null });
+        _ = try data_storage.put(&tx, "key", .{ .string = "value" }, .{ .expires_at = null });
     }
     var failing_vtable = data_storage.vtable.*;
     failing_vtable.forEach = child_tests.failVisit;
@@ -472,7 +472,7 @@ test "successful automatic background save clears cooldown and produces a loadab
     {
         var tx = try backend_storage.begin("foo");
         defer tx.end();
-        _ = try backend_storage.put(&tx, .{ .string = "bar" }, .{ .expires_at = null });
+        _ = try backend_storage.put(&tx, "foo", .{ .string = "bar" }, .{ .expires_at = null });
     }
 
     var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
@@ -522,7 +522,7 @@ test "successful automatic background save clears cooldown and produces a loadab
 
     var tx = try fresh_storage.begin("foo");
     defer tx.end();
-    const loaded = try fresh_storage.get(&tx) orelse return error.TestUnexpectedResult;
+    const loaded = try fresh_storage.get(&tx, "foo") orelse return error.TestUnexpectedResult;
     switch (loaded.value) {
         .string => |str| try testing.expectEqualStrings("bar", str),
     }

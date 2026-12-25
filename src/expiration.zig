@@ -93,14 +93,14 @@ test "runRound visits every db in a round, not just the first" {
     {
         var tx = try data_storages[0].begin("expiring-zero");
         defer tx.end();
-        _ = try data_storages[0].put(&tx, .{ .string = "value" }, .{
+        _ = try data_storages[0].put(&tx, "expiring-zero", .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
     {
         var tx = try data_storages[1].begin("expiring-one");
         defer tx.end();
-        _ = try data_storages[1].put(&tx, .{ .string = "value" }, .{
+        _ = try data_storages[1].put(&tx, "expiring-one", .{ .string = "value" }, .{
             .expires_at = time.nowMs(testing.io) - 1,
         });
     }
@@ -131,7 +131,7 @@ test "runRound expires multiple keys with the largest configured batch" {
         var tx = try data_storages[0].beginAll();
         defer tx.end();
         for ([_][]const u8{ "first", "second" }) |key| {
-            _ = try data_storages[0].putAt(&tx, key, .{ .string = "value" }, .{
+            _ = try data_storages[0].put(&tx, key, .{ .string = "value" }, .{
                 .expires_at = time.nowMs(testing.io) - 1,
             });
         }
