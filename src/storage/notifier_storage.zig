@@ -37,6 +37,8 @@ _db_index: u32,
 
 const vtable: Storage.VTable = .{
     .acquire = acquire,
+    .release = release,
+    .shardIndex = shardIndex,
     .get = get,
     .put = put,
     .remove = remove,
@@ -57,6 +59,7 @@ pub fn storage(self: *NotifierStorage) Storage {
         .ptr = self,
         .vtable = &vtable,
         ._io = self._inner._io,
+        ._allocator = self._inner._allocator,
         .shard_count = self._inner.shard_count,
     };
 }
@@ -79,9 +82,19 @@ pub fn init(
     };
 }
 
-pub fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!Storage.ShardLockGuard {
+pub fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     return self._inner.vtable.acquire(self._inner.ptr, scope);
+}
+
+pub fn release(ptr: *anyopaque, scope: Storage.Scope) void {
+    const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
+    self._inner.vtable.release(self._inner.ptr, scope);
+}
+
+pub fn shardIndex(ptr: *anyopaque, key: []const u8) usize {
+    const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
+    return self._inner.shardIndex(key);
 }
 
 // TODO: Figure out do we need to clean up our own or not here
@@ -90,10 +103,10 @@ pub fn deinit(ptr: *anyopaque) void {
     return self._inner.deinit();
 }
 
-pub fn get(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.Object {
+pub fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
     if (self._aof) |aof| {
-        const maybe_exp = try self._inner.vtable.getExp(self._inner.ptr, tx, key);
+        const maybe_exp = try self._inner.vtable.getExp(self._inner.ptr, key);
         if (maybe_exp) |exp| {
             if (time.isPastTime(self._inner._io, exp.expires_at)) {
                 var aof_tx = try aof.begin();
@@ -104,7 +117,7 @@ pub fn get(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) 
                 });
                 errdefer record.abort();
 
-                const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
+                const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, key);
                 if (is_removed) {
                     self._persistence_state.recordChange();
                     record.publish();
@@ -116,16 +129,16 @@ pub fn get(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) 
             }
         }
 
-        return self._inner.vtable.get(self._inner.ptr, tx, key);
+        return self._inner.vtable.get(self._inner.ptr, key);
     }
 
-    const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
+    const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, key);
     if (is_removed) self._persistence_state.recordChange();
 
-    return self._inner.vtable.get(self._inner.ptr, tx, key);
+    return self._inner.vtable.get(self._inner.ptr, key);
 }
 
-pub fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
@@ -133,7 +146,7 @@ pub fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, 
         const expires_at: ?time.UnixMs = if (options.expires_at) |exp|
             exp
         else if (options.keepttl) blk: {
-            const maybe_exp = try self._inner.vtable.getExp(self._inner.ptr, tx, key);
+            const maybe_exp = try self._inner.vtable.getExp(self._inner.ptr, key);
             break :blk if (maybe_exp) |exp| exp.expires_at else null;
         } else null;
 
@@ -148,14 +161,14 @@ pub fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, 
         } });
         errdefer record.abort();
 
-        const result = try self._inner.vtable.put(self._inner.ptr, tx, key, value, options);
+        const result = try self._inner.vtable.put(self._inner.ptr, key, value, options);
         self._persistence_state.recordChange();
         record.publish();
         try aof.flush(time.nowMs(self._io), .{ .mode = .if_required });
         return result;
     }
 
-    const result = try self._inner.vtable.put(self._inner.ptr, tx, key, value, options);
+    const result = try self._inner.vtable.put(self._inner.ptr, key, value, options);
     self._persistence_state.recordChange();
     return result;
 }
@@ -163,7 +176,7 @@ pub fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, 
 // remove returns void meaning it cannot say if anything was actually deleted.
 // DEL for a missing key gets journaled too. DEL on missing key is idempotent on replay. We have to accept this
 // TODO: make report whether or not if removed something or not.
-pub fn remove(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
+pub fn remove(ptr: *anyopaque, key: []const u8) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
@@ -175,40 +188,40 @@ pub fn remove(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u
         });
         errdefer record.abort();
 
-        try self._inner.vtable.remove(self._inner.ptr, tx, key);
+        try self._inner.vtable.remove(self._inner.ptr, key);
         self._persistence_state.recordChange();
         record.publish();
         try aof.flush(time.nowMs(self._io), .{ .mode = .if_required });
         return;
     }
 
-    try self._inner.vtable.remove(self._inner.ptr, tx, key);
+    try self._inner.vtable.remove(self._inner.ptr, key);
     self._persistence_state.recordChange();
 }
 
-pub fn removeIfExpired(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!bool {
+pub fn removeIfExpired(ptr: *anyopaque, key: []const u8) anyerror!bool {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
+    return self._inner.vtable.removeIfExpired(self._inner.ptr, key);
 }
 
-pub fn getExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.ObjectExpiration {
+pub fn getExp(ptr: *anyopaque, key: []const u8) anyerror!?entry.ObjectExpiration {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.getExp(self._inner.ptr, tx, key);
+    return self._inner.vtable.getExp(self._inner.ptr, key);
 }
 
 // TODO: setExp doesn't journal. Harmless today since no command reaches this
 // without also writing a value; EXPIRE/PERSIST/GETEX will need to journal
 // from here once they exist.
-pub fn setExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, exp: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+pub fn setExp(ptr: *anyopaque, key: []const u8, exp: ?time.UnixMs) anyerror!entry.ObjectExpiration {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.setExp(self._inner.ptr, tx, key, exp);
+    return self._inner.vtable.setExp(self._inner.ptr, key, exp);
 }
 
-pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
+pub fn tryExpireRandom(ptr: *anyopaque, scope: Storage.Scope) anyerror!?[]const u8 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
 
     if (self._aof) |aof| {
-        const maybe_key = try self._inner.vtable.sampleExpirableKey(self._inner.ptr, tx);
+        const maybe_key = try self._inner.vtable.sampleExpirableKey(self._inner.ptr, scope);
         const key = maybe_key orelse return null;
         errdefer self._allocator.free(key);
 
@@ -223,7 +236,7 @@ pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyer
         });
         errdefer record.abort();
 
-        const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, tx, key);
+        const is_removed = try self._inner.vtable.removeIfExpired(self._inner.ptr, key);
         if (!is_removed) {
             record.abort();
             self._allocator.free(key);
@@ -236,36 +249,36 @@ pub fn tryExpireRandom(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyer
         return key;
     }
 
-    const maybe_key = try self._inner.vtable.tryExpireRandom(self._inner.ptr, tx);
+    const maybe_key = try self._inner.vtable.tryExpireRandom(self._inner.ptr, scope);
     if (maybe_key != null) self._persistence_state.recordChange();
 
     return maybe_key;
 }
 
-pub fn getExpirableCount(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
+pub fn getExpirableCount(ptr: *anyopaque, scope: Storage.Scope) Storage.CountError!u32 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.getExpirableCount(self._inner.ptr, tx);
+    return self._inner.vtable.getExpirableCount(self._inner.ptr, scope);
 }
 
-pub fn sampleExpirableKey(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
+pub fn sampleExpirableKey(ptr: *anyopaque, scope: Storage.Scope) anyerror!?[]const u8 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.sampleExpirableKey(self._inner.ptr, tx);
+    return self._inner.vtable.sampleExpirableKey(self._inner.ptr, scope);
 }
 
 // TODO: same gap as setExp. PERSIST will need to journal from here.
-pub fn clearExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
+pub fn clearExp(ptr: *anyopaque, key: []const u8) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.clearExp(self._inner.ptr, tx, key);
+    return self._inner.vtable.clearExp(self._inner.ptr, key);
 }
 
-pub fn size(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
+pub fn size(ptr: *anyopaque) Storage.CountError!u32 {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.size(self._inner.ptr, tx);
+    return self._inner.vtable.size(self._inner.ptr);
 }
 
-pub fn forEach(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
+pub fn forEach(ptr: *anyopaque, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {
     const self: *NotifierStorage = @ptrCast(@alignCast(ptr));
-    return self._inner.vtable.forEach(self._inner.ptr, tx, ctx, visit);
+    return self._inner.vtable.forEach(self._inner.ptr, ctx, visit);
 }
 
 test "storage rejects transactions from another database or its notifier" {

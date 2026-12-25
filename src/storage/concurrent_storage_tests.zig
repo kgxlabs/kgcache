@@ -128,7 +128,7 @@ test "canceling ordered database and shard acquisition releases the acquired pre
         defer earlier.end();
         var free = try dbs[1].beginShard(1);
         defer free.end();
-        try testing.expectError(error.TransactionMismatch, dbs[1].vtable.getExpirableCount(dbs[1].ptr, &earlier._lock_tx));
+        try testing.expectError(error.TransactionMismatch, dbs[1].getExpirableCount(&earlier));
     }
 
     {
@@ -137,7 +137,7 @@ test "canceling ordered database and shard acquisition releases the acquired pre
         const other_shard = (dbs[1].shardIndex("key") + 1) % dbs[1].shard_count;
         var other = try dbs[1].beginShard(other_shard);
         defer other.end();
-        try testing.expectError(error.TransactionMismatch, dbs[1].vtable.get(dbs[1].ptr, &other._lock_tx, "key"));
+        try testing.expectError(error.TransactionMismatch, dbs[1].get(&other, "key"));
     }
 
     const all = try Storage.beginAllDatabases(testing.allocator, &dbs);
@@ -201,9 +201,6 @@ test "a sparse transaction owns its sorted IDs and leaves other shards available
     defer tx.end();
     try testing.expectEqualSlices(usize, &.{ 3, 1, 3 }, &requested);
     @memset(&requested, 0);
-    try testing.expectEqual(2, tx._lock_tx.held_count);
-    try testing.expectEqual(1, tx._lock_tx.shardAt(0));
-    try testing.expectEqual(3, tx._lock_tx.shardAt(1));
 
     try testing.expectError(error.Canceled, storage.beginShard(1));
     try testing.expectError(error.Canceled, storage.beginShard(3));
@@ -217,7 +214,6 @@ test "a sparse transaction owns its sorted IDs and leaves other shards available
     try testing.expectError(error.TransactionMismatch, storage.get(&tx, &key2));
     try testing.expectError(error.TransactionMismatch, storage.put(&tx, &key2, .{ .string = "wrong" }, .{ .expires_at = null }));
     try testing.expectError(error.TransactionMismatch, storage.remove(&tx, &key2));
-    try testing.expectError(error.TransactionMismatch, storage.vtable.size(storage.ptr, &tx._lock_tx));
 
     for ([_][1]u8{ key1, key3 }) |key| {
         _ = try storage.put(&tx, &key, .{ .string = "inside" }, .{ .expires_at = null });
@@ -236,6 +232,9 @@ test "a sparse transaction owns its sorted IDs and leaves other shards available
 
     try testing.expect(try storage.tryExpireRandom(&tx) == null);
     try testing.expectEqual(1, try storage.getExpirableCount(&other));
+
+    tx.end();
+    try testing.expectError(error.TransactionMismatch, storage.getExpirableCount(&tx));
 }
 
 test "invalid subsets and allocation failure leave the shard locks available" {
