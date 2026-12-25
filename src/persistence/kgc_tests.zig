@@ -1,7 +1,6 @@
 const std = @import("std");
 const StorageInterface = @import("../storage/interface.zig");
 const Snapshot = @import("snapshot_interface.zig");
-const object = @import("../object.zig");
 const time = @import("../time.zig");
 const KgcEncoder = @import("../codec/kgc_encoder.zig");
 const PersistenceState = @import("../persistence_state.zig");
@@ -243,7 +242,7 @@ test "storage visitor failure keeps the previous snapshot and removes encoder st
 
     var failing_vtable = data_storage.vtable.*;
     failing_vtable.forEach = struct {
-        fn fail(_: *anyopaque, _: *const StorageInterface.ShardLockGuard, _: *anyopaque, _: *const fn (*anyopaque, []const u8, object.Object, ?time.UnixMs) anyerror!void) anyerror!void {
+        fn fail(_: *anyopaque, _: *anyopaque, _: StorageInterface.Visitor) anyerror!void {
             return error.TestStorageVisit;
         }
     }.fail;

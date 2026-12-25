@@ -17,6 +17,8 @@ const BeginProbeStorage = struct {
 
     const probe_vtable: Storage.VTable = .{
         .acquire = BeginProbeStorage.acquire,
+        .release = BeginProbeStorage.release,
+        .shardIndex = BeginProbeStorage.shardIndex,
         .get = BeginProbeStorage.get,
         .put = BeginProbeStorage.put,
         .remove = BeginProbeStorage.remove,
@@ -37,6 +39,7 @@ const BeginProbeStorage = struct {
             .ptr = self,
             .vtable = &probe_vtable,
             ._io = self.inner._io,
+            ._allocator = self.inner._allocator,
             .shard_count = self.inner.shard_count,
         };
     }
@@ -45,75 +48,84 @@ const BeginProbeStorage = struct {
         self.attempting.store(false, .release);
     }
 
-    fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!Storage.ShardLockGuard {
+    fn acquire(ptr: *anyopaque, scope: Storage.Scope) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
         self.attempting.store(true, .release);
         return self.inner.vtable.acquire(self.inner.ptr, scope);
     }
 
-    fn get(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.Object {
+    fn release(ptr: *anyopaque, scope: Storage.Scope) void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.get(self.inner.ptr, tx, key);
+        self.inner.vtable.release(self.inner.ptr, scope);
     }
 
-    fn put(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
+    fn shardIndex(ptr: *anyopaque, key: []const u8) usize {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.put(self.inner.ptr, tx, key, value, options);
+        return self.inner.shardIndex(key);
     }
 
-    fn remove(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
+    fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.remove(self.inner.ptr, tx, key);
+        return self.inner.vtable.get(self.inner.ptr, key);
     }
 
-    fn removeIfExpired(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!bool {
+    fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.removeIfExpired(self.inner.ptr, tx, key);
+        return self.inner.vtable.put(self.inner.ptr, key, value, options);
     }
 
-    fn getExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!?entry.ObjectExpiration {
+    fn remove(ptr: *anyopaque, key: []const u8) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.getExp(self.inner.ptr, tx, key);
+        return self.inner.vtable.remove(self.inner.ptr, key);
     }
 
-    fn setExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+    fn removeIfExpired(ptr: *anyopaque, key: []const u8) anyerror!bool {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.setExp(self.inner.ptr, tx, key, expires_at);
+        return self.inner.vtable.removeIfExpired(self.inner.ptr, key);
     }
 
-    fn getExpirableCount(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
+    fn getExp(ptr: *anyopaque, key: []const u8) anyerror!?entry.ObjectExpiration {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.getExpirableCount(self.inner.ptr, tx);
+        return self.inner.vtable.getExp(self.inner.ptr, key);
     }
 
-    fn sampleExpirableKey(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
+    fn setExp(ptr: *anyopaque, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.sampleExpirableKey(self.inner.ptr, tx);
+        return self.inner.vtable.setExp(self.inner.ptr, key, expires_at);
     }
 
-    fn tryExpireRandom(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) anyerror!?[]const u8 {
+    fn getExpirableCount(ptr: *anyopaque, scope: Storage.Scope) Storage.CountError!u32 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.tryExpireRandom(self.inner.ptr, tx);
+        return self.inner.vtable.getExpirableCount(self.inner.ptr, scope);
     }
 
-    fn clearExp(ptr: *anyopaque, tx: *const Storage.ShardLockGuard, key: []const u8) anyerror!void {
+    fn sampleExpirableKey(ptr: *anyopaque, scope: Storage.Scope) anyerror!?[]const u8 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.clearExp(self.inner.ptr, tx, key);
+        return self.inner.vtable.sampleExpirableKey(self.inner.ptr, scope);
     }
 
-    fn size(ptr: *anyopaque, tx: *const Storage.ShardLockGuard) Storage.CountError!u32 {
+    fn tryExpireRandom(ptr: *anyopaque, scope: Storage.Scope) anyerror!?[]const u8 {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.size(self.inner.ptr, tx);
+        return self.inner.vtable.tryExpireRandom(self.inner.ptr, scope);
+    }
+
+    fn clearExp(ptr: *anyopaque, key: []const u8) anyerror!void {
+        const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
+        return self.inner.vtable.clearExp(self.inner.ptr, key);
+    }
+
+    fn size(ptr: *anyopaque) Storage.CountError!u32 {
+        const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
+        return self.inner.vtable.size(self.inner.ptr);
     }
 
     fn forEach(
         ptr: *anyopaque,
-        tx: *const Storage.ShardLockGuard,
         ctx: *anyopaque,
         visit: Storage.Visitor,
     ) anyerror!void {
         const self: *BeginProbeStorage = @ptrCast(@alignCast(ptr));
-        return self.inner.vtable.forEach(self.inner.ptr, tx, ctx, visit);
+        return self.inner.vtable.forEach(self.inner.ptr, ctx, visit);
     }
 
     fn deinit(ptr: *anyopaque) void {
