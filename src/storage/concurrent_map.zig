@@ -170,12 +170,17 @@ pub fn ConcurrentMap(comptime ShardStorage: type) type {
             if (total == 0) return null;
 
             // One uniform rank also handles all-shard callers with unequal TTL populations.
-            var rank = helpers.random(self.io, 0, total - 1);
+            const rank = helpers.random(self.io, 0, total - 1);
+            return try self.allocator.dupe(u8, self.keyAtRank(selection, rank));
+        }
+
+        fn keyAtRank(self: *Self, selection: Selection, index: usize) []const u8 {
+            var rank = index;
             const shard_storages = self.shards.items(.storage);
             for (0..selection.len) |i| {
                 const shard = &shard_storages[selection.at(i)];
                 const count = shard.expirationCount();
-                if (rank < count) return try self.allocator.dupe(u8, shard.keyAtRank(rank));
+                if (rank < count) return shard.keyAtRank(rank);
 
                 rank -= count;
             }
@@ -215,4 +220,53 @@ pub fn ConcurrentMap(comptime ShardStorage: type) type {
             self.shards.deinit(self.allocator);
         }
     };
+}
+
+test "each rank selects one TTL key across shards after growth and reuse" {
+    const ShardStorage = @import("shard_storage.zig");
+    const testing = std.testing;
+    var map = try ConcurrentMap(ShardStorage).init(testing.io, testing.allocator, 4);
+    const store = map.storage();
+    defer store.deinit();
+
+    var tx = try store.beginAll();
+    defer tx.end();
+
+    const limits = [4]usize{ 1, 0, 4, 40 };
+    var counts = [4]usize{ 0, 0, 0, 0 };
+    var expected = [_]bool{false} ** 256;
+    for (0..256) |i| {
+        const key = [1]u8{@intCast(i)};
+        const shard = store.shardIndex(&key);
+        if (counts[shard] == limits[shard]) continue;
+        _ = try store.put(&tx, &key, .{ .string = &key }, .{ .expires_at = 0 });
+        counts[shard] += 1;
+        expected[i] = shard != 2;
+    }
+    try testing.expectEqual(limits, counts);
+
+    for (&expected, 0..) |*member, i| {
+        if (!member.*) continue;
+        const key = [1]u8{@intCast(i)};
+        if (store.shardIndex(&key) != 3) continue;
+        switch (i % 4) {
+            0 => try store.clearExp(&tx, &key),
+            1 => try store.remove(&tx, &key),
+            2 => {
+                try store.remove(&tx, &key);
+                _ = try store.put(&tx, &key, .{ .string = "new" }, .{ .expires_at = 0 });
+            },
+            else => {},
+        }
+        member.* = i % 4 >= 2;
+    }
+
+    const selection = map.select(.{ .shards = &.{ 0, 1, 3 } });
+    for (0..map.expirationCount(selection)) |rank| {
+        const key = map.keyAtRank(selection, rank);
+        try testing.expectEqual(1, key.len);
+        try testing.expect(expected[key[0]]);
+        expected[key[0]] = false;
+    }
+    try testing.expect(std.mem.indexOfScalar(bool, &expected, true) == null);
 }
