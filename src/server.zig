@@ -109,7 +109,7 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
     }
 
     for (self._storage_backends) |*backend| {
-        backend.* = try storage.init(io, allocator);
+        backend.* = try storage.init(io, allocator, config.shards_per_db);
         initialized += 1;
     }
 

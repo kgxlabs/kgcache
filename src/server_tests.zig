@@ -103,6 +103,20 @@ test "create builds the full object graph and destroy leaks nothing" {
     try server.destroy(.cleanup);
 }
 
+test "server applies the configured shard count to every database" {
+    const testing = std.testing;
+    const config: Config = .{ .num_databases = 2, .shards_per_db = 3 };
+    const result = Server.create(testing.io, testing.allocator, config, logging.NoopLogger.logger(), .{});
+    if (storage.ServerStorage == storage.DefaultStorage) {
+        return testing.expectError(error.DefaultStorageRequiresOneShard, result);
+    }
+
+    const server = try result;
+    defer server.destroy(.cleanup) catch unreachable;
+    try testing.expectEqual(config.num_databases, server._data_storages.len);
+    for (server._data_storages) |db| try testing.expectEqual(config.shards_per_db, db.shard_count);
+}
+
 test "snapshot and AOF persistence use relative and absolute dir" {
     const testing = std.testing;
     for ([_]bool{ false, true }) |absolute_dir| {

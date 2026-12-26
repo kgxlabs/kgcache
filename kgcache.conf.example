@@ -60,6 +60,10 @@
 # Range: 1 to 4294967295.
 # databases 16
 
+# Shards per database at startup. Each shard has its own lock.
+# ConcurrentStorage accepts 1 to 65535. DefaultStorage accepts only 1.
+# shards-per-db 1
+
 # Shared directory for snapshots and the AOF directory. It must already
 # exist. A relative path resolves from the process working directory,
 # not this config file's location. `~` is not expanded. Give the user
@@ -88,13 +92,12 @@
 # Range: 1 to 127.
 # active-expire-budget-ms 10
 
-# Number of keys sampled per expiration batch, per database, before
-# deciding whether to keep going or move to the next database.
+# Number of keys sampled per expiration batch in the current shard.
 # Range: 1 to 127.
 # active-expire-batch-size 20
 
 # If at least this percentage of a batch came back expired, immediately
-# run another batch on the same database instead of moving on.
+# run another batch on the same shard.
 # Range: 1 to 100.
 # active-expire-threshold-percent 25
 

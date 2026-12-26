@@ -49,6 +49,7 @@ test "file and CLI numeric settings accept the same boundaries and reject invali
         .{ .name = "max-fd-backoff-ms", .field = "max_fd_backoff_ms", .minimum = @as(i128, 1), .maximum = std.math.maxInt(u32) },
         .{ .name = "threads", .field = "threads", .minimum = @as(i128, 1), .maximum = 128 },
         .{ .name = "databases", .field = "num_databases", .minimum = @as(i128, 1), .maximum = @min(std.math.maxInt(u32), std.math.maxInt(usize)) },
+        .{ .name = "shards-per-db", .field = "shards_per_db", .minimum = @as(i128, 1), .maximum = std.math.maxInt(u16) },
         .{ .name = "cron-interval-ms", .field = "cron_interval_ms", .minimum = @as(i128, 1), .maximum = std.math.maxInt(i64) },
         .{ .name = "active-expire-budget-ms", .field = "active_expire_budget_ms", .minimum = @as(i128, 1), .maximum = std.math.maxInt(i8) },
         .{ .name = "active-expire-batch-size", .field = "active_expire_batch_size", .minimum = @as(i128, 1), .maximum = std.math.maxInt(i8) },
