@@ -26,7 +26,7 @@ pub fn run(
 ) void {
     const round_duration = std.Io.Duration.fromMilliseconds(config.cron_interval_ms);
     var next_refusal_summary = std.Io.Clock.awake.now(io).addDuration(refusal_summary_interval);
-    var start: usize = 0;
+    var cursor: expiration.Cursor = .{};
 
     while (!stop_requested.load(.acquire)) {
         io.sleep(round_duration, .awake) catch |err| {
@@ -39,12 +39,10 @@ pub fn run(
 
         reportRefusalsIfDue(logger, refusal_counters, std.Io.Clock.awake.now(io), &next_refusal_summary);
 
-        const next_start = expiration.runRound(io, allocator, data_storages, start, config) catch |err| {
+        expiration.runRound(io, allocator, data_storages, &cursor, config) catch |err| {
             logger.err("cron: expiration round failed", err, @errorReturnTrace());
             continue;
         };
-        // on success of exp round, advance to next db
-        start = next_start;
 
         // clean up forked child processes if any
         {

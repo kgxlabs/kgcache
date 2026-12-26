@@ -122,11 +122,12 @@ zero-budget behavior, forced child termination, and total-stop limits.
 | `cron-interval-ms` | `100` | 1 through 9223372036854775807 ms between cron rounds |
 | `active-expire-budget-ms` | `10` | 1 through 127 ms shared by an expiration round across databases |
 | `active-expire-batch-size` | `20` | 1 through 127 sampled keys per batch |
-| `active-expire-threshold-percent` | `25` | 1 through 100; expired percentage that requests another batch in that database |
+| `active-expire-threshold-percent` | `25` | 1 through 100, expired percentage that requests another batch in that shard |
 
 Cron handles expiration, AOF flushing, automatic persistence checks, and
-child completion. Active expiration samples keys under storage transactions
-and rotates the first database in each round. GET also removes expired keys.
+child completion. Active expiration samples TTL keys within one shard at a time.
+When the budget expires, the next round starts at the following shard.
+GET also removes expired keys.
 
 ## Save rules
 

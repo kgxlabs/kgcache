@@ -47,7 +47,7 @@ _persistence_state: PersistenceState,
 _kgc: persistence.KgcPersistence,
 _aof: ?persistence.AofPersistence,
 
-_default_storages: []storage.DefaultStorage,
+_storage_backends: []storage.ServerStorage,
 _notifier_storages: []storage.NotifierStorage,
 _data_storages: []storage.Interface,
 _mem_store: store.MemoryStore,
@@ -101,11 +101,16 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
     self._worker_failure_event = .unset;
     self._worker_failure = null;
 
-    self._default_storages = try allocator.alloc(storage.DefaultStorage, num_databases);
-    for (self._default_storages) |*s| s.* = storage.DefaultStorage.init(io, allocator);
+    self._storage_backends = try allocator.alloc(storage.ServerStorage, num_databases);
+    var initialized: usize = 0;
     errdefer {
-        for (self._default_storages) |*s| s.storage().deinit();
-        allocator.free(self._default_storages);
+        for (self._storage_backends[0..initialized]) |*backend| backend.storage().deinit();
+        allocator.free(self._storage_backends);
+    }
+
+    for (self._storage_backends) |*backend| {
+        backend.* = try storage.init(io, allocator);
+        initialized += 1;
     }
 
     self._persistence_state = PersistenceState.init(io, .{ .mutual_exclusive = config.exclusive_bg_persistence });
@@ -131,7 +136,7 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
     if (!config.append_only) {
         const raw_storages = try allocator.alloc(storage.Interface, num_databases);
         defer allocator.free(raw_storages);
-        for (0..num_databases) |i| raw_storages[i] = self._default_storages[i].storage();
+        for (0..num_databases) |i| raw_storages[i] = self._storage_backends[i].storage();
         try kgc_snapshot.load(raw_storages);
     }
 
@@ -145,7 +150,7 @@ pub fn create(io: std.Io, allocator: std.mem.Allocator, config: Config, logger: 
         self._notifier_storages[i] = storage.NotifierStorage.init(
             io,
             allocator,
-            self._default_storages[i].storage(),
+            self._storage_backends[i].storage(),
             maybe_aof_journal,
             &self._persistence_state,
             @intCast(i),
@@ -321,7 +326,7 @@ fn acceptConnections(self: *Server) anyerror!void {
 }
 
 // Unwinds `create` in reverse. `_store.deinit()` chains through
-// `MemoryStore.deinit` -> `NotifierStorage.deinit` -> `DefaultStorage.deinit`,
+// `MemoryStore.deinit` -> `NotifierStorage.deinit` -> the storage backend,
 // so the storage backends must not be deinitialized separately here.
 // Returns the first cleanup source after releasing safe resources. An
 // unresolved child keeps persistence resources alive.
@@ -380,7 +385,7 @@ pub fn destroy(self: *Server, reason: StopReason) anyerror!void {
 
     self._allocator.free(self._data_storages);
     self._allocator.free(self._notifier_storages);
-    self._allocator.free(self._default_storages);
+    self._allocator.free(self._storage_backends);
     self._allocator.free(self._snapshot_path);
     self._allocator.destroy(self);
 
