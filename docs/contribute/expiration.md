@@ -13,15 +13,14 @@ bookkeeping or cron policy. The application-facing behavior is in
 [expiration.runRound](../../src/expiration.zig) after each configured tick.
 One `active-expire-budget-ms` limit covers the whole round across databases.
 
-For each database, the round samples a batch of TTL records. When the expired
-percentage reaches `active-expire-threshold-percent`, it tries another batch
-while budget remains. `active-expire-batch-size` sets the sample count. The
-starting database rotates between rounds so a busy database does not always
-consume the first part of the budget.
+The worker visits shards in database order. It saves the next database and
+shard before checking the current shard for TTL keys. Empty shards also count
+toward the time budget. A round ends after one pass or when the budget expires.
+The next round resumes at the saved position.
 
-Each count check and sampled removal takes a storage transaction. It releases
-that transaction on success and failure. Active expiration is enabled today;
-the older warning about an unreleased storage lock no longer describes it.
+Each sample holds one shard transaction. When the expired percentage reaches
+`active-expire-threshold-percent`, the worker tries another batch on that shard.
+`active-expire-batch-size` sets the sample count.
 
 GET also removes an expired entry when reading it. Sampling does not remove
 every entry at its exact deadline. DBSIZE can still include expired entries
@@ -56,9 +55,16 @@ when replacing keys or changing the backend. Applied expiration removals pass
 through `NotifierStorage`, so they also produce journal DEL records and advance
 the dirty count.
 
+## Select the server backend
+
+The server uses the `DefaultStorage` list described above. To use
+`ConcurrentStorage`, set `ServerStorage` in [storage.zig](../../src/storage.zig)
+and rebuild. Each shard stores values in a hash map and deadlines in Zig's
+array hash map. Cleanup samples a uniform index into its dense array of TTL keys.
+
 ## Account for metadata
 
-On the current 64-bit target:
+The default list backend has these costs on the current 64-bit target.
 
 | Part | Size | Applies to |
 | --- | ---: | --- |

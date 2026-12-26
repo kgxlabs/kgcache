@@ -7,12 +7,13 @@ const helpers = @import("../helpers.zig");
 
 const DefaultStorage = @This();
 
-// Each entry stores an expiration-list index even when it is `null`; see
-// `entry.Object.exp_index`. On this 64-bit target the value is 32 bytes. This
-// is only the map value: `StringHashMap` also stores the key slice, metadata,
-// and unused capacity required by its load factor.
-// NOTE: Inline values are safe, but resize or rehash can invalidate getPtr() pointers.
-const EntryObjectMap = std.StringHashMap(entry.Object);
+// The original list backend keeps its reverse index private.
+const ListEntry = struct {
+    value: object.Object,
+    exp_index: ?usize,
+};
+
+const EntryObjectMap = std.StringHashMap(ListEntry);
 
 // An expiration record is exactly 24 bytes on this 64-bit target: a 16-byte
 // key slice (pointer + length) and an 8-byte millisecond timestamp. `ArrayList`
@@ -113,7 +114,7 @@ pub fn get(ptr: *anyopaque, key: []const u8) anyerror!?entry.Object {
 
     const value = self._entry_map.get(key) orelse return null;
 
-    return value;
+    return .{ .value = value.value };
 }
 
 pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Storage.PutOptions) anyerror!entry.Object {
@@ -167,7 +168,7 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
         existing.value = .{ .string = owned_value };
 
         self._allocator.free(old_value.string);
-        return existing.*;
+        return .{ .value = existing.value };
     }
 
     const owned_key = try self._allocator.dupe(u8, key);
@@ -176,7 +177,7 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
     const owned_value = try self._allocator.dupe(u8, string_value);
     errdefer self._allocator.free(owned_value);
 
-    var entry_object: entry.Object = .{
+    var entry_object: ListEntry = .{
         .value = .{ .string = owned_value },
         .exp_index = null,
     };
@@ -191,7 +192,7 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
 
     try self._entry_map.put(owned_key, entry_object);
 
-    return entry_object;
+    return .{ .value = entry_object.value };
 }
 
 pub fn remove(ptr: *anyopaque, key: []const u8) anyerror!void {
@@ -317,7 +318,7 @@ fn removeByKey(self: *DefaultStorage, key: []const u8, mode: Storage.RemovalMode
 
 // Move the last item to index and overwrite it and then pop the last item hole
 // NOTE: This is not a actual swap but rather make the hole and pop it
-fn swapRemoveExpiration(self: *DefaultStorage, entry_object: *entry.Object) void {
+fn swapRemoveExpiration(self: *DefaultStorage, entry_object: *ListEntry) void {
     const index = entry_object.exp_index orelse return;
     const last_index = self._expirables.items.len - 1;
 
