@@ -18,6 +18,7 @@ max_clients: u32 = 10_000,
 max_fd_backoff_ms: u32 = 1000,
 threads: u16 = 4,
 num_databases: usize = 16,
+shards_per_db: u16 = 1,
 // Shared persistence directory, resolved from the process working directory.
 dir: []const u8 = ".",
 dbfilename: []const u8 = "dump.kgc",

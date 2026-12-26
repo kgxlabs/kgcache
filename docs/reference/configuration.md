@@ -32,6 +32,11 @@ CLI settings. Settings are read once at startup; there is no live CONFIG API.
 | `max-fd-backoff-ms` | `1000` | 1 through 4294967295 ms. Maximum listener retry delay after file descriptor exhaustion. |
 | `threads` | `4` | 1 through 128; connection worker count |
 | `databases` | `16` | 1 through 4294967295; valid SELECT indices are 0 through count minus 1 |
+| `shards-per-db` | `1` | 1 through 65535 with `ConcurrentStorage`. Builds using `DefaultStorage` accept only 1. |
+
+`shards-per-db` sets the number of independently locked shards in each database.
+For example, `--shards-per-db 8` with 16 databases creates 128 shards in total.
+Set the worker count separately with `threads`. Restart the server to change the shard count.
 
 The buffer setting does not change the fixed
 [request limits](protocol.md#request-limits). There is no `maxmemory` setting.

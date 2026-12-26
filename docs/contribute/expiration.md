@@ -2,12 +2,10 @@
 
 [Docs](../README.md) / [Contribute](README.md) / Expiration
 
-The server uses `ConcurrentStorage` with **one shard per database**. Each shard
-has a mutex, a value map, and a TTL index. The server sets the shard count in
-`storage.init`. Changing it requires a rebuild. A backend keeps that count for
-its lifetime. Direct callers of `ConcurrentStorage.init` can pass a different
-count. Zero or a count too large for the shard allocation returns
-`InvalidShardCount`. [Server storage](../../src/storage.zig)
+The server uses `ConcurrentStorage`. At startup, `shards-per-db` sets the
+shard count for every database. It defaults to one. Each shard has a mutex,
+a value map, and a TTL index. The count stays fixed until restart.
+[Configuration reference](../reference/configuration.md#network-and-databases)
 
 ## Store keys and deadlines
 

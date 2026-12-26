@@ -230,20 +230,20 @@ test "CLI prepares every directive in argv order beside process arguments" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var cli = try Cli.parse(&arena, .{ .vector = &.{
-        "kgcache",                   "--bind",                        "0.0.0.0",                    "--port",                          "7000",
-        "--reuse-address",           "no",                            "--connection-buffer-size",   "2048",                            "--client-buffer-memory-limit",
-        "8192",                      "--maxclients",                  "20000",                      "--max-fd-backoff-ms",             "250",
-        "--threads",                 "8",                             "--databases",                "4",                               "--dir",
-        "data files",                "--dbfilename",                  "state.kgc",                  "--cron-interval-ms",              "250",
-        "--active-expire-budget-ms", "15",                            "--active-expire-batch-size", "30",                              "--active-expire-threshold-percent",
-        "50",                        "--exclusive-bg-persistence",    "no",                         "--persistence-shutdown-grace-ms", "10000",
-        "--save",                    "60",                            "1",                          "--shutdown-save",                 "no",
-        "--ready-fd",                "3",                             "cache.conf",                 "--appendonly",                    "yes",
-        "--appendfsync",             "always",                        "--appenddirname",            "history",                         "--appendfilename",
-        "journal.aof",               "--auto-aof-rewrite-percentage", "0",                          "--auto-aof-rewrite-min-size",     "2048",
-        "--aof-load-truncated",      "no",                            "--bgsave-retry-delay-ms",    "0",                               "--port",
-        "7001",                      "--save",                        "",                           "--save",                          "300",
-        "10",
+        "kgcache",                         "--bind",                            "0.0.0.0",                   "--port",                        "7000",
+        "--reuse-address",                 "no",                                "--connection-buffer-size",  "2048",                          "--client-buffer-memory-limit",
+        "8192",                            "--maxclients",                      "20000",                     "--max-fd-backoff-ms",           "250",
+        "--threads",                       "8",                                 "--databases",               "4",                             "--shards-per-db",
+        "3",                               "--dir",                             "data files",                "--dbfilename",                  "state.kgc",
+        "--cron-interval-ms",              "250",                               "--active-expire-budget-ms", "15",                            "--active-expire-batch-size",
+        "30",                              "--active-expire-threshold-percent", "50",                        "--exclusive-bg-persistence",    "no",
+        "--persistence-shutdown-grace-ms", "10000",                             "--save",                    "60",                            "1",
+        "--shutdown-save",                 "no",                                "--ready-fd",                "3",                             "cache.conf",
+        "--appendonly",                    "yes",                               "--appendfsync",             "always",                        "--appenddirname",
+        "history",                         "--appendfilename",                  "journal.aof",               "--auto-aof-rewrite-percentage", "0",
+        "--auto-aof-rewrite-min-size",     "2048",                              "--aof-load-truncated",      "no",                            "--bgsave-retry-delay-ms",
+        "0",                               "--port",                            "7001",                      "--save",                        "",
+        "--save",                          "300",                               "10",
     } });
     defer cli.deinit();
     try testing.expectEqualStrings("cache.conf", cli.config_path.?);
@@ -264,6 +264,7 @@ test "CLI prepares every directive in argv order beside process arguments" {
     expected.max_fd_backoff_ms = 250;
     expected.threads = 8;
     expected.num_databases = 4;
+    expected.shards_per_db = 3;
     expected.dir = "data files";
     expected.dbfilename = "state.kgc";
     expected.cron_interval_ms = 250;

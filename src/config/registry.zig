@@ -25,6 +25,7 @@ const definitions = [_]DirectiveDefinition{
     integerDirective("max-fd-backoff-ms", "max_fd_backoff_ms", u32, 1, std.math.maxInt(u32)),
     integerDirective("threads", "threads", u16, 1, 128),
     integerDirective("databases", "num_databases", usize, 1, @min(std.math.maxInt(u32), std.math.maxInt(usize))),
+    integerDirective("shards-per-db", "shards_per_db", u16, 1, std.math.maxInt(u16)),
     stringDirective("dir", "dir", Config.validateDir),
     stringDirective("dbfilename", "dbfilename", Config.validateDbfilename),
     integerDirective("cron-interval-ms", "cron_interval_ms", i64, 1, std.math.maxInt(i64)),
@@ -380,7 +381,7 @@ test {
 test "find returns static definitions and matches names case-sensitively" {
     const testing = std.testing;
     const entries = all();
-    try testing.expectEqual(27, entries.len);
+    try testing.expectEqual(28, entries.len);
 
     for (entries, 0..) |definition, index| {
         try testing.expect(find(definition.name).? == &entries[index]);
@@ -430,6 +431,7 @@ test "single-value preparation and application agree with file parsing for every
         .{ .line = "max-fd-backoff-ms 250", .value = .{ .u32_value = 250 } },
         .{ .line = "threads 8", .value = .{ .u16_value = 8 } },
         .{ .line = "databases 4", .value = .{ .usize_value = 4 } },
+        .{ .line = "shards-per-db 3", .value = .{ .u16_value = 3 } },
         .{ .line = "dir data files", .value = .{ .string = "data files" } },
         .{ .line = "dbfilename state.kgc", .value = .{ .string = "state.kgc" } },
         .{ .line = "cron-interval-ms 250", .value = .{ .i64_value = 250 } },
@@ -476,6 +478,7 @@ test "integer callbacks enforce every directive's boundaries and number syntax" 
         .{ .name = "max-fd-backoff-ms", .minimum = 1, .maximum = std.math.maxInt(u32) },
         .{ .name = "threads", .minimum = 1, .maximum = 128 },
         .{ .name = "databases", .minimum = 1, .maximum = @min(std.math.maxInt(u32), std.math.maxInt(usize)) },
+        .{ .name = "shards-per-db", .minimum = 1, .maximum = std.math.maxInt(u16) },
         .{ .name = "cron-interval-ms", .minimum = 1, .maximum = std.math.maxInt(i64) },
         .{ .name = "active-expire-budget-ms", .minimum = 1, .maximum = std.math.maxInt(i8) },
         .{ .name = "active-expire-batch-size", .minimum = 1, .maximum = std.math.maxInt(i8) },

@@ -9,8 +9,11 @@ pub const ConcurrentStorage = concurrent_map.ConcurrentMap(ShardStorage);
 
 pub const ServerStorage = ConcurrentStorage;
 
-pub fn init(io: std.Io, allocator: std.mem.Allocator) !ServerStorage {
-    if (ServerStorage == DefaultStorage) return DefaultStorage.init(io, allocator);
+pub fn init(io: std.Io, allocator: std.mem.Allocator, shard_count: usize) !ServerStorage {
+    if (ServerStorage == DefaultStorage) {
+        if (shard_count != 1) return error.DefaultStorageRequiresOneShard;
+        return DefaultStorage.init(io, allocator);
+    }
 
-    return ServerStorage.init(io, allocator, 1);
+    return ServerStorage.init(io, allocator, shard_count);
 }
