@@ -7,7 +7,7 @@ const ShardStorage = @import("storage/shard_storage.zig");
 
 pub const ConcurrentStorage = concurrent_map.ConcurrentMap(ShardStorage);
 
-pub const ServerStorage = DefaultStorage;
+pub const ServerStorage = ConcurrentStorage;
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator) !ServerStorage {
     if (ServerStorage == DefaultStorage) return DefaultStorage.init(io, allocator);
