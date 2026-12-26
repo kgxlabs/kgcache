@@ -213,7 +213,7 @@ test "cleanup resumes at the next shard after the shared budget expires" {
     config.active_expire_budget_ms = 2;
     try runRound(budget_io, testing.allocator, &databases, &cursor, config);
     try testing.expectEqual(Cursor{ .database = 1 }, cursor);
-    config.active_expire_budget_ms = 127;
+    config.active_expire_budget_ms = 5;
     try runRound(budget_io, testing.allocator, &databases, &cursor, config);
     try testing.expectEqual(Cursor{ .database = 1 }, cursor);
 }

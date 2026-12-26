@@ -123,52 +123,20 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
         .string => |string| string,
     };
 
-    if (self._entry_map.getPtr(key)) |existing| {
+    if (self._entry_map.getEntry(key)) |existing| {
         const owned_value = try self._allocator.dupe(u8, string_value);
         errdefer self._allocator.free(owned_value);
 
-        const old_value = existing.value;
-
-        // no expiration set and no existing expiration
-        // only update if keepttl is false
-        if (options.expires_at == null and existing.exp_index != null and !options.keepttl) {
-            swapRemoveExpiration(self, existing);
-            existing.exp_index = null;
+        if (options.expires_at) |deadline| {
+            try self.putExpiration(existing.key_ptr.*, existing.value_ptr, deadline);
+        } else if (!options.keepttl) {
+            self.swapRemoveExpiration(existing.value_ptr);
         }
 
-        //NOTE: we dont need to handle expiration set and existing expiration since it is invalid option stacking and
-        //it should be handled at the set commander validation layer
-
-        // update if expiration set and existing expiration
-        if (options.expires_at != null and existing.exp_index != null) {
-            const last_index = self._expirables.items.len - 1;
-            if (existing.exp_index.? > last_index) {
-                unreachable;
-            }
-
-            self._expirables.items[existing.exp_index.?].expires_at = options.expires_at.?;
-        }
-
-        // Append new if expiration set but no existing expiration
-        if (options.expires_at != null and existing.exp_index == null) {
-            const stored_key_ptr = self._entry_map.getKeyPtr(key) orelse unreachable;
-            const stored_key = stored_key_ptr.*;
-
-            try self._expirables.append(self._allocator, .{
-                .key = stored_key,
-                .expires_at = options.expires_at.?,
-            });
-
-            const index = self._expirables.items.len - 1;
-            existing.exp_index = index;
-        }
-
-        // TODO: Handle all types
-        // NOTE: Setting map only after all the fallible work to make sure that allocation failure does not cause corruption on existing value.
-        existing.value = .{ .string = owned_value };
-
+        const old_value = existing.value_ptr.value;
+        existing.value_ptr.value = .{ .string = owned_value };
         self._allocator.free(old_value.string);
-        return .{ .value = existing.value };
+        return .{ .value = existing.value_ptr.value };
     }
 
     const owned_key = try self._allocator.dupe(u8, key);
@@ -182,16 +150,12 @@ pub fn put(ptr: *anyopaque, key: []const u8, value: object.Object, options: Stor
         .exp_index = null,
     };
 
-    if (options.expires_at) |expires_ms| {
-        try self._expirables.append(self._allocator, .{ .key = owned_key, .expires_at = expires_ms });
-        errdefer _ = self._expirables.pop();
-
-        const index = self._expirables.items.len - 1;
-        entry_object.exp_index = index;
+    try self._entry_map.ensureUnusedCapacity(1);
+    if (options.expires_at) |deadline| {
+        try self.putExpiration(owned_key, &entry_object, deadline);
     }
 
-    try self._entry_map.put(owned_key, entry_object);
-
+    self._entry_map.putAssumeCapacityNoClobber(owned_key, entry_object);
     return .{ .value = entry_object.value };
 }
 
@@ -213,11 +177,28 @@ pub fn getExp(ptr: *anyopaque, key: []const u8) anyerror!?entry.ObjectExpiration
     return self._expirables.items[index];
 }
 
-pub fn setExp(_: *anyopaque, _: []const u8, _: ?time.UnixMs) anyerror!entry.ObjectExpiration {
-    return entry.ObjectExpiration{
-        .key = "foo",
-        .expires_at = 1785000509089,
-    };
+fn putExpiration(self: *DefaultStorage, key: []const u8, item: *ListEntry, deadline: time.UnixMs) !void {
+    if (item.exp_index) |index| {
+        self._expirables.items[index].expires_at = deadline;
+        return;
+    }
+
+    try self._expirables.append(self._allocator, .{ .key = key, .expires_at = deadline });
+    item.exp_index = self._expirables.items.len - 1;
+}
+
+pub fn setExp(ptr: *anyopaque, key: []const u8, expires_at: ?time.UnixMs) anyerror!entry.ObjectExpiration {
+    const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
+    const item = self._entry_map.getEntry(key) orelse return error.KeyNotFound;
+    if (expires_at) |deadline| {
+        try self.putExpiration(item.key_ptr.*, item.value_ptr, deadline);
+        return .{ .key = item.key_ptr.*, .expires_at = deadline };
+    }
+
+    const index = item.value_ptr.exp_index orelse return error.NoExpiration;
+    const removed = self._expirables.items[index];
+    self.swapRemoveExpiration(item.value_ptr);
+    return removed;
 }
 
 pub fn tryExpireRandom(ptr: *anyopaque, scope: Storage.Scope) anyerror!?[]const u8 {
@@ -257,8 +238,10 @@ pub fn getExpirableCount(ptr: *anyopaque, _: Storage.Scope) Storage.CountError!u
     return @intCast(self._expirables.items.len);
 }
 
-pub fn clearExp(_: *anyopaque, _: []const u8) anyerror!void {
-    return;
+pub fn clearExp(ptr: *anyopaque, key: []const u8) anyerror!void {
+    const self: *DefaultStorage = @ptrCast(@alignCast(ptr));
+    const item = self._entry_map.getPtr(key) orelse return;
+    self.swapRemoveExpiration(item);
 }
 
 pub fn forEach(ptr: *anyopaque, ctx: *anyopaque, visit: Storage.Visitor) anyerror!void {

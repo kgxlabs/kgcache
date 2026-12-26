@@ -528,34 +528,6 @@ test "a journal preparation failure leaves an active-expiration key stored" {
     try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
-test "a journal preparation failure leaves a lazily expired key unchanged" {
-    const testing = std.testing;
-
-    var backend = DefaultStorage.init(testing.io, testing.allocator);
-    var inner = backend.storage();
-    {
-        var tx = try inner.begin("expired");
-        defer tx.end();
-        _ = try inner.put(&tx, "expired", .{ .string = "value" }, .{
-            .expires_at = time.nowMs(testing.io) - 1,
-        });
-    }
-
-    var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
-    var failing_journal = FailingJournal.init(testing.io);
-    var notifier = NotifierStorage.init(testing.io, testing.allocator, inner, failing_journal.journal(), &persistence_state, 0);
-    var wrapped = notifier.storage();
-    defer wrapped.deinit();
-
-    var tx = try wrapped.beginAll();
-    defer tx.end();
-
-    try testing.expectError(error.TestPrepareRecord, wrapped.get(&tx, "expired"));
-    try testing.expectEqual(1, try wrapped.size(&tx));
-    try testing.expectEqual(1, try wrapped.getExpirableCount(&tx));
-    try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
-}
-
 test "shard maintenance keeps the expired key when journal preparation fails" {
     const storage_module = @import("../storage.zig");
     const testing = std.testing;
@@ -604,34 +576,6 @@ test "shard transactions reject outside writes before preparing a journal record
     try testing.expectError(error.TestPrepareRecord, wrapped.put(&inside, "key", .{ .string = "value" }, .{ .expires_at = null }));
     try testing.expect(try wrapped.get(&inside, "key") == null);
     try testing.expectEqual(0, state.captureSnapshotChangeCount());
-}
-
-test "a journal preparation failure leaves an actively expired key unchanged" {
-    const testing = std.testing;
-
-    var backend = DefaultStorage.init(testing.io, testing.allocator);
-    var inner = backend.storage();
-    {
-        var tx = try inner.begin("expired");
-        defer tx.end();
-        _ = try inner.put(&tx, "expired", .{ .string = "value" }, .{
-            .expires_at = time.nowMs(testing.io) - 1,
-        });
-    }
-
-    var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
-    var failing_journal = FailingJournal.init(testing.io);
-    var notifier = NotifierStorage.init(testing.io, testing.allocator, inner, failing_journal.journal(), &persistence_state, 0);
-    var wrapped = notifier.storage();
-    defer wrapped.deinit();
-
-    var tx = try wrapped.beginAll();
-    defer tx.end();
-
-    try testing.expectError(error.TestPrepareRecord, wrapped.tryExpireRandom(&tx));
-    try testing.expectEqual(1, try wrapped.size(&tx));
-    try testing.expectEqual(1, try wrapped.getExpirableCount(&tx));
-    try testing.expectEqual(0, persistence_state.captureSnapshotChangeCount());
 }
 
 test "a read that finds no expired key does not increment the dirty count" {

@@ -2,89 +2,88 @@
 
 [Docs](../README.md) / [Contribute](README.md) / Expiration
 
-Expiration has a read path and a sampled background path. Both remove data
-through the storage transaction boundary. Use this guide when changing TTL
-bookkeeping or cron policy. The application-facing behavior is in
-[strings and expiration](../develop/strings.md).
+The server uses `ConcurrentStorage` with **one shard per database**. Each shard
+has a mutex, a value map, and a TTL index. The server sets the shard count in
+`storage.init`. Changing it requires a rebuild. A backend keeps that count for
+its lifetime. Direct callers of `ConcurrentStorage.init` can pass a different
+count. Zero or a count too large for the shard allocation returns
+`InvalidShardCount`. [Server storage](../../src/storage.zig)
+
+## Store keys and deadlines
+
+The shard's string hash map owns a copy of each key and value. Its array hash
+map holds one absolute deadline per expiring key and borrows the stored key
+bytes. Overwriting a value keeps the original key allocation. Deletion drops
+the TTL record before freeing the key. A failed allocation during a put can
+leave spare capacity. The previous value, deadline, and TTL membership stay
+valid. [Shard storage](../../src/storage/shard_storage.zig)
+
+A put with an explicit deadline replaces the old deadline. `KEEPTTL` keeps
+it. An ordinary overwrite clears it. At the backend boundary, `clearExp` is
+idempotent. `setExp(key, null)` returns the removed expiration or
+`NoExpiration` for a persistent key. Setting or removing a deadline with
+`setExp` on a missing key returns `KeyNotFound`. See the
+[command behavior](../develop/strings.md).
+
+## Choose the transaction scope
+
+| Begin with | Operations and scope |
+| --- | --- |
+| `begin(key)` | Key operations on that exact key. Keep the caller's key bytes alive and unchanged until `end()`. |
+| `beginShard(id)` or `beginShards(ids)` | Key operations, TTL counts, and samples within the selected shards. Use `shardIndex(key)` to find the shard. |
+| `beginAll()` | All shards in one database. Required for `size` and snapshot iteration with `forEach`. |
+
+The transaction owns its shard selection. For example, `{ 3, 1, 3 }` locks
+shards 1 and 3 once each. The caller may reuse the ID slice after acquisition.
+An empty request returns `EmptyShardSet`. An out-of-range ID returns
+`InvalidShard`. Validation and any ID allocation finish before locking.
+
+Acquire the full scope up front. The wrapper locks shards in ascending order.
+For a snapshot across databases, pass the databases to `beginAllDatabases` in
+ascending index order. Cancellation releases acquired locks in reverse order.
+Using an ended transaction, a foreign owner, or a key outside the scope
+returns `TransactionMismatch` before the notifier can prepare an AOF record.
+Counts that exceed the interface's `u32` range return `Overflow`.
+[Storage interface](../../src/storage/interface.zig)
+
+Values returned by `get` and `put` borrow storage. Overwriting or deleting
+the entry invalidates its old value. Expiration records borrow the key until
+deletion. Copy any borrowed bytes needed after the transaction ends. Snapshot
+visitors borrow their arguments for the call. Mutating storage during a visit
+invalidates the iterator.
 
 ## Trace an expiration round
 
-[cron.zig](../../src/cron.zig) calls
-[expiration.runRound](../../src/expiration.zig) after each configured tick.
-One `active-expire-budget-ms` limit covers the whole round across databases.
+Cron visits shards in database order. One `active-expire-budget-ms` limit
+covers the whole round, including empty shards. The cursor advances before
+each visit. A round ends after one pass or when the budget expires. The next
+round starts at the saved position. [Expiration worker](../../src/expiration.zig)
 
-The worker visits shards in database order. It saves the next database and
-shard before checking the current shard for TTL keys. Empty shards also count
-toward the time budget. A round ends after one pass or when the budget expires.
-The next round resumes at the saved position.
+A sample draws one uniform rank among all TTL records in the transaction's
+scope. Shards contribute ranks in proportion to their TTL counts. Every TTL
+key has the same chance of selection, and repeated draws may return the same
+key. Sampling returns `null` when the selected shards have no TTL records.
+Both `sampleExpirableKey`
+and a successful `tryExpireRandom` return an owned key copy. Free it with
+the storage allocator. [Concurrent map](../../src/storage/concurrent_map.zig)
 
-Each sample holds one shard transaction. When the expired percentage reaches
-`active-expire-threshold-percent`, the worker tries another batch on that shard.
-`active-expire-batch-size` sets the sample count.
+Cron samples one shard per transaction. If the sampled key is still live,
+`tryExpireRandom` returns `null` and keeps the key.
+When the expired percentage in a batch of `active-expire-batch-size` attempts
+reaches `active-expire-threshold-percent`, cron tries another batch on that
+shard. GET also removes an expired entry on read. DBSIZE can still count
+expired entries awaiting cleanup. Snapshot iteration skips them.
 
-GET also removes an expired entry when reading it. Sampling does not remove
-every entry at its exact deadline. DBSIZE can still include expired entries
-until lazy or active cleanup reaches them.
+With AOF enabled, the notifier holds the storage lock, takes the journal lock,
+and prepares a DEL before removing an expired key. A preparation failure keeps
+the key, deadline, and dirty count intact. After removal, the notifier advances
+the dirty count, publishes the DEL, and flushes as required.
+[Notifier storage](../../src/storage/notifier_storage.zig)
 
-## Maintain the indexes
+## List backend
 
-The default backend uses a hash map for values and an array for TTL records:
-
-```text
-Hash map entry                    Expiration array
-key -> value, exp_index ----------> key slice, expires_at
-```
-
-An entry without expiration has a null `exp_index`. An expiring entry holds
-its index into the array. This gives direct access to the TTL record after a
-key lookup.
-
-Removal uses swap-remove. Move the final TTL record into the removed slot,
-update that moved key's index, then shorten the array. Keep these changes in
-the same transaction. Otherwise a later removal could address another key's
-record or a freed slot.
-
-```text
-before: [b@0, c@1, d@2]
-remove: b@0
-after:  [d@0, c@1]       d's map entry now points to index 0
-```
-
-TTL records borrow their key slices from stored entries. Preserve that lifetime
-when replacing keys or changing the backend. Applied expiration removals pass
-through `NotifierStorage`, so they also produce journal DEL records and advance
-the dirty count.
-
-## Select the server backend
-
-The server uses the `DefaultStorage` list described above. To use
-`ConcurrentStorage`, set `ServerStorage` in [storage.zig](../../src/storage.zig)
-and rebuild. Each shard stores values in a hash map and deadlines in Zig's
-array hash map. Cleanup samples a uniform index into its dense array of TTL keys.
-
-## Account for metadata
-
-The default list backend has these costs on the current 64-bit target.
-
-| Part | Size | Applies to |
-| --- | ---: | --- |
-| Base string-value payload | 16 bytes | Every key |
-| `exp_index: ?usize` | 16 bytes | Every key, even without a TTL |
-| Expiration array record | 24 bytes | Each key with a TTL |
-
-If every key expires, these direct parts total 56 bytes per key: 5.6 MB for
-100,000 keys, 56 MB for one million, or 560 MB for ten million. They exclude
-value bytes, keys, hash buckets, allocator overhead, and spare array capacity.
-They are not estimates of total process memory.
-
-This layout trades metadata space for direct TTL updates and random sampling.
-Changing it needs to preserve index consistency, borrowing rules, sampling,
-and journaled deletion semantics.
-
-## Verify a change
-
-Run `zig build test`. The regression cases in
-[expiration.zig](../../src/expiration.zig) cover multiple databases and the
-largest configured batch. [Storage tests](../../src/storage) cover session
-release, swap-remove bookkeeping, journal preparation failure, and applied
-expiration records. Add a test at the boundary whose invariant changes.
+`DefaultStorage` is the single-lock alternative. Each value stores an optional
+`exp_index` into an array of TTL records. Removal moves the last TTL record
+into the hole and updates that key's index. On a 64-bit target the optional
+index takes 16 bytes per stored key, and each TTL array slot takes 24 bytes.
+[DefaultStorage](../../src/storage/default_storage.zig)

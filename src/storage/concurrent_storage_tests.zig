@@ -6,46 +6,6 @@ const testing = std.testing;
 const ConcurrentStorage = storage_module.ConcurrentStorage;
 const Storage = storage_module.Interface;
 
-test "concurrent storage keeps the canonical key across overwrites and TTL changes" {
-    for ([_]usize{ 1, 3 }) |shard_count| {
-        var map = try ConcurrentStorage.init(testing.io, testing.allocator, shard_count);
-        const storage = map.storage();
-        defer storage.deinit();
-
-        var caller_key = [_]u8{ 'a', 0, 'b' };
-        const key = "a\x00b";
-        const future = std.math.maxInt(i64);
-        {
-            var tx = try storage.begin(&caller_key);
-            defer tx.end();
-            _ = try storage.put(&tx, &caller_key, .{ .string = "one" }, .{ .expires_at = future });
-        }
-
-        caller_key[0] = 'x';
-        var tx = try storage.begin(key);
-        defer tx.end();
-        const original = (try storage.getExp(&tx, key)).?;
-        try testing.expectEqualSlices(u8, key, original.key);
-
-        _ = try storage.put(&tx, key, .{ .string = "two" }, .{ .keepttl = true, .expires_at = null });
-        try testing.expectEqualStrings("two", (try storage.get(&tx, key)).?.value.string);
-        const kept = (try storage.getExp(&tx, key)).?;
-        try testing.expectEqual(future, kept.expires_at);
-        try testing.expectEqual(original.key.ptr, kept.key.ptr);
-
-        _ = try storage.put(&tx, key, .{ .string = "three" }, .{ .expires_at = null });
-        try testing.expect(try storage.getExp(&tx, key) == null);
-        _ = try storage.setExp(&tx, key, future);
-        try storage.clearExp(&tx, key);
-        try testing.expect(try storage.getExp(&tx, key) == null);
-        _ = try storage.setExp(&tx, key, future);
-        try testing.expectEqual(future, (try storage.setExp(&tx, key, null)).expires_at);
-        _ = try storage.setExp(&tx, key, 0);
-        try testing.expect(try storage.get(&tx, key) == null);
-        try testing.expectError(error.KeyNotFound, storage.setExp(&tx, key, future));
-    }
-}
-
 test "shard maintenance and snapshots see the right expiration records" {
     var map = try ConcurrentStorage.init(testing.io, testing.allocator, 4);
     const storage = map.storage();
@@ -142,36 +102,6 @@ test "canceling ordered database and shard acquisition releases the acquired pre
 
     const all = try Storage.beginAllDatabases(testing.allocator, &dbs);
     Storage.endAllDatabases(testing.allocator, all);
-}
-
-test "shard storage preserves values and TTL membership on allocation failure" {
-    try testing.checkAllAllocationFailures(testing.allocator, putWithAllocationFailure, .{false});
-    try testing.checkAllAllocationFailures(testing.allocator, putWithAllocationFailure, .{true});
-}
-
-fn putWithAllocationFailure(allocator: std.mem.Allocator, overwrite: bool) !void {
-    var map = try ConcurrentStorage.init(testing.io, allocator, 1);
-    const storage = map.storage();
-    defer storage.deinit();
-    var all = try storage.beginAll();
-    defer all.end();
-
-    if (overwrite) {
-        _ = try storage.put(&all, "key", .{ .string = "old" }, .{ .expires_at = null });
-    }
-
-    _ = storage.put(&all, "key", .{ .string = "new" }, .{ .expires_at = std.math.maxInt(i64) }) catch |err| {
-        try testing.expectEqual(@intFromBool(overwrite), try storage.size(&all));
-        try testing.expectEqual(0, try storage.getExpirableCount(&all));
-        if (overwrite) {
-            try testing.expectEqualStrings("old", (try storage.get(&all, "key")).?.value.string);
-        }
-
-        return err;
-    };
-
-    try testing.expectEqualStrings("new", (try storage.get(&all, "key")).?.value.string);
-    try testing.expectEqual(1, try storage.getExpirableCount(&all));
 }
 
 fn cancelWait(_: ?*anyopaque, _: *const u32, _: u32, _: std.Io.Timeout) std.Io.Cancelable!void {

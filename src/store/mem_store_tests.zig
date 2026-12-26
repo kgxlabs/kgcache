@@ -750,6 +750,7 @@ test "AOF rewrite waits for active Storage work and preserves all databases" {
 }
 
 test "KGC bgsave waits for active Storage work and preserves all databases" {
+    const storage_module = @import("../storage.zig");
     const Context = struct {
         data_store: *Store,
         returned: std.atomic.Value(bool) = .init(false),
@@ -769,18 +770,20 @@ test "KGC bgsave waits for active Storage work and preserves all databases" {
     cwd.deleteFile(testing.io, path) catch {};
     defer cwd.deleteFile(testing.io, path) catch {};
 
-    var backend_zero = DefaultStorage.init(testing.io, testing.allocator);
-    var backend_one = DefaultStorage.init(testing.io, testing.allocator);
-    var probe_one: BeginProbeStorage = .{ .inner = backend_one.storage() };
-    const storage_one = probe_one.storage();
     var persistence_state = PersistenceState.init(testing.io, .{ .mutual_exclusive = false });
     var kgc_backend = try persistence.KgcPersistence.init(testing.io, testing.allocator, &persistence_state, path);
+    var backend_zero = DefaultStorage.init(testing.io, testing.allocator);
+    var backend_one = try storage_module.ConcurrentStorage.init(testing.io, testing.allocator, 3);
+    var probe_one: BeginProbeStorage = .{ .inner = backend_one.storage() };
+    const storage_one = probe_one.storage();
     var memory_store = MemoryStore.init(testing.allocator, &.{ backend_zero.storage(), storage_one }, kgc_backend.snapshot(), null);
     var data_store = memory_store.store();
     defer data_store.deinit();
 
     try setStoreValue(&data_store, "zero", "first", 0);
-    try setStoreValue(&data_store, "one", "second", 1);
+    const keys = [_][]const u8{ "one", "two" };
+    try testing.expect(storage_one.shardIndex(keys[0]) != storage_one.shardIndex(keys[1]));
+    for (keys) |key| try setStoreValue(&data_store, key, key, 1);
 
     var held = try storage_one.begin("one");
     probe_one.reset();
@@ -826,11 +829,11 @@ test "KGC bgsave waits for active Storage work and preserves all databases" {
         const loaded = try fresh_zero_storage.get(&tx, "zero") orelse return error.TestUnexpectedResult;
         try expectObjectString(loaded.value, "first");
     }
-    {
-        var tx = try fresh_one_storage.begin("one");
+    for (keys) |key| {
+        var tx = try fresh_one_storage.begin(key);
         defer tx.end();
-        const loaded = try fresh_one_storage.get(&tx, "one") orelse return error.TestUnexpectedResult;
-        try expectObjectString(loaded.value, "second");
+        const loaded = try fresh_one_storage.get(&tx, key) orelse return error.TestUnexpectedResult;
+        try expectObjectString(loaded.value, key);
     }
 }
 
